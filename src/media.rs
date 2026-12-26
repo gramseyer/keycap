@@ -77,9 +77,42 @@ pub(crate) fn validate_upload(path: &std::path::Path) -> Result<(), &'static str
         .to_ascii_lowercase();
     if !matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "webm" | "mov"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "txt"
+            | "md"
+            | "log"
+            | "diff"
+            | "patch"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "csv"
+            | "xml"
+            | "html"
+            | "css"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "rs"
+            | "go"
+            | "py"
+            | "sh"
+            | "sql"
+            | "pdf"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
     ) {
-        return Err("Choose a PNG, JPEG, WebP, GIF, MP4, MOV or WebM file");
+        return Err("Unsupported file type");
     }
     let info = path
         .metadata()
@@ -103,7 +136,7 @@ pub(crate) async fn draft_thumbnail(path: PathBuf) -> Result<Arc<RenderImage>, &
         if bytes.len() > MAX_BYTES {
             return Err("Image exceeds the size limit");
         }
-        image::decode_image(bytes, false, (144, 144))
+        image::decode_image(&bytes, false, (144, 144))
     })
     .await
 }
@@ -115,9 +148,56 @@ impl Attachment {
     pub fn title(&self) -> &str {
         self.object.title.trim()
     }
+    pub fn size(&self) -> i64 {
+        self.object.size
+    }
 
     pub fn gallery_image(&self) -> bool {
         self.is_image() && self.file().is_some()
+    }
+
+    pub fn is_document(&self) -> bool {
+        self.file().is_none() && !self.object.filename.is_empty()
+    }
+
+    pub fn raw_filename(&self) -> Option<&str> {
+        let name = self.object.filename.trim();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Return a single-component filename safe for save prompts and temp files.
+    pub fn safe_filename(&self) -> String {
+        sanitize_filename(&self.object.filename, "attachment")
+    }
+
+    /// Only allow 1-click external opening for non-executable document and
+    /// media formats; scripts, bundles, and archives stay Save-only.
+    pub fn can_open_externally(&self) -> bool {
+        let safe = self.safe_filename();
+        let ext = std::path::Path::new(&safe)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(
+            ext.as_str(),
+            "txt"
+                | "md"
+                | "log"
+                | "diff"
+                | "patch"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "csv"
+                | "pdf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+        )
     }
 
     pub fn label(&self) -> String {
@@ -295,13 +375,164 @@ fn auto_link(card: &preview::Preview, settings: &Settings) -> bool {
     }
 }
 
+pub(crate) fn sanitize_filename(raw: &str, fallback: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn format_bytes(bytes: i64) -> String {
+    if bytes < 0 {
+        return String::new();
+    }
+    let bytes = bytes as u64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
+    }
+}
+
 pub async fn original(
     path: PathBuf,
     chat: String,
     message: u32,
-) -> Result<Arc<RenderImage>, &'static str> {
+) -> Result<(Arc<RenderImage>, Arc<Vec<u8>>), &'static str> {
     let data = rpc::media::download(&path, &chat, message, false).await?;
-    on_interactive_thread(move || image::original(data)).await
+    on_interactive_thread(move || {
+        let decoded = image::original(&data)?;
+        Ok((decoded, Arc::new(data)))
+    })
+    .await
+}
+
+pub async fn preview_image(
+    path: PathBuf,
+    chat: String,
+    message: u32,
+) -> Result<Arc<RenderImage>, &'static str> {
+    let data = rpc::media::download(&path, &chat, message, true).await?;
+    on_interactive_thread(move || image::decode(data, false)).await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn encode_clipboard_png(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    image::encode_png(data)
+}
+
+pub async fn download_file(
+    path: PathBuf,
+    chat: String,
+    message: u32,
+) -> Result<Vec<u8>, &'static str> {
+    rpc::media::download(&path, &chat, message, false).await
+}
+
+#[cfg(target_os = "macos")]
+fn quarantine_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn setxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *const c_void,
+            size: usize,
+            position: u32,
+            options: c_int,
+        ) -> c_int;
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+    let name = c"com.apple.quarantine";
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let value = format!("0081;{secs:08x};Keycap;");
+    // SAFETY: c_path and name are NUL-terminated; value points to value.len() readable bytes.
+    let rc = unsafe {
+        setxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Atomically write untrusted attachment bytes to a user-chosen destination,
+/// applying macOS Gatekeeper quarantine before persisting so saved files
+/// cannot bypass first-open checks or leave partial files on failure.
+pub(crate) fn write_quarantined_atomic(
+    dest: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = dest.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination has no parent",
+        )
+    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    #[cfg(target_os = "macos")]
+    if let Err(err) = quarantine_file(tmp.path()) {
+        // Only tolerate filesystems that do not support extended attributes (ENOTSUP = 45).
+        if err.raw_os_error() != Some(45) {
+            return Err(err);
+        }
+    }
+    tmp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Write untrusted attachment bytes to a private (0600) new temp file for
+/// 1-click Open, requiring macOS Gatekeeper quarantine before returning.
+pub(crate) fn write_quarantined_private(
+    dest: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)?;
+    if let Err(err) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+    drop(file);
+    #[cfg(target_os = "macos")]
+    if let Err(err) = quarantine_file(dest) {
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+    Ok(())
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -487,5 +718,76 @@ mod tests {
         assert!(video.auto(&settings));
         settings.images = false;
         assert!(!png.auto(&settings) && !gif.auto(&settings) && !video.auto(&settings));
+    }
+
+    #[test]
+    fn document_attachments_validate_sanitize_and_gate_external_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "trace.log",
+            "fix.diff",
+            "change.patch",
+            "data.json",
+            "spec.pdf",
+            "logs.zip",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"payload").unwrap();
+            assert!(validate_upload(&path).is_ok(), "{name}");
+        }
+        let bad = dir.path().join("installer.dmg");
+        std::fs::write(&bad, b"payload").unwrap();
+        assert!(validate_upload(&bad).is_err());
+
+        assert_eq!(
+            sanitize_filename("../../.secret.log", "attachment"),
+            "secret.log"
+        );
+        assert_eq!(sanitize_filename("..", "attachment"), "attachment");
+        assert_eq!(sanitize_filename("..pdf", "attachment"), "pdf");
+        assert_eq!(sanitize_filename("-flag.log", "attachment"), "-flag.log");
+        assert_eq!(sanitize_filename("a\\b\x07c.txt", "attachment"), "abc.txt");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
+
+        let make = |filename: &str, mime: &str| -> Attachment {
+            serde_json::from_value(serde_json::json!({
+                "object":{"filename":filename,"mimeType":mime,"size":100}
+            }))
+            .unwrap()
+        };
+        assert!(make("trace.log", "text/plain").is_document());
+        assert!(make("trace.log", "text/plain").can_open_externally());
+        assert!(make("archive.zip", "application/zip").is_document());
+        assert!(!make("archive.zip", "application/zip").can_open_externally());
+        assert!(!make("run.sh", "text/x-shellscript").can_open_externally());
+        // Leading-dot filenames become extensionless after sanitization and stay Save-only.
+        assert!(!make("..pdf", "application/pdf").can_open_externally());
+        assert!(!make("...txt", "text/plain").can_open_externally());
+        assert!(!make("photo.png", "image/png").is_document());
+
+        // Atomic save and private open helpers write full bytes (and quarantine on macOS).
+        let saved = dir.path().join("saved.txt");
+        write_quarantined_atomic(&saved, b"hello").unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"hello");
+        let opened = dir.path().join("opened.txt");
+        write_quarantined_private(&opened, b"world").unwrap();
+        assert_eq!(std::fs::read(&opened).unwrap(), b"world");
+        #[cfg(target_os = "macos")]
+        {
+            for p in [&saved, &opened] {
+                let out = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-p", "com.apple.quarantine"])
+                    .arg(p)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "missing quarantine xattr on {p:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains(";Keycap;"),
+                    "unexpected quarantine value"
+                );
+            }
+        }
     }
 }

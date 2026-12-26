@@ -12,7 +12,10 @@ use std::{os::unix::net::UnixStream, path::Path};
 
 mod actions;
 pub(crate) mod media;
+mod search;
+pub use search::{SearchEvent, SearchHit, search_inbox};
 mod send;
+pub(crate) use send::is_slash_command;
 pub mod service;
 mod updates;
 pub use updates::{SERVICE_STOPPED, listen, mark_read};
