@@ -274,6 +274,7 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         self.picker = None;
+        self.context_menu = None;
         if self.panel_is(panel) {
             if matches!(panel, PanelKind::Find | PanelKind::SearchInbox) {
                 self.tool_input.read(cx).focus_handle(cx).focus(window, cx);
@@ -525,8 +526,8 @@ impl Inbox {
                     .text_color(theme.popover_foreground)
                     .border_1()
                     .border_color(theme.border)
-                    .rounded_xl()
-                    .shadow_2xl()
+                    .rounded(theme.radius_lg)
+                    .when(theme.shadow, |el| el.shadow_2xl())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -563,7 +564,7 @@ impl Inbox {
                                     .mt_1()
                                     .px_3()
                                     .py_2()
-                                    .rounded_md()
+                                    .rounded(cx.theme().radius)
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -1216,7 +1217,7 @@ impl Inbox {
                             .mt_1()
                             .px_3()
                             .py_2()
-                            .rounded_md()
+                            .rounded(theme.radius)
                             .cursor_pointer()
                             .when(i == selected, |row| row.bg(theme.accent))
                             .hover(|s| s.bg(theme.muted))
