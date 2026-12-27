@@ -1,4 +1,5 @@
 mod identity;
+pub(super) use identity::initials;
 
 use super::*;
 use crate::{
@@ -296,7 +297,7 @@ impl Inbox {
         if let Some(id) = self.timeline.highlight.take()
             && self.panel.is_none()
         {
-            self.find_hit = Some(id);
+            self.flash_hit(id, cx);
         }
         self.sync_media(cx);
     }
@@ -307,7 +308,7 @@ impl Inbox {
         };
         if let Some(i) = chat.messages.iter().position(|m| m.id == target) {
             self.cancel_seek(cx);
-            self.find_hit = Some(target);
+            self.flash_hit(target, cx);
             if matches!(self.status, Status::Preview) {
                 self.preview_scroll.scroll_to_item(i);
             }
@@ -497,6 +498,8 @@ impl Inbox {
                 )
             })
             .when(unread, |v| {
+                let rule = || div().flex_1().h(px(1.)).bg(theme.info.opacity(0.45));
+                let text_color = super::Inbox::readable_accent(theme.info, theme.is_dark());
                 v.child(
                     div()
                         .id("unread")
@@ -504,27 +507,39 @@ impl Inbox {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_color(if theme.mode.is_dark() {
-                            rgb(0x75b7ff)
-                        } else {
-                            rgb(0x1463b8)
-                        })
                         .mt_2()
+                        .mb_1()
                         .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .child(div().flex_1().h(px(1.)).bg(rgb(0x3288e6)))
-                        .child(if chat.read < last.id {
-                            "Unread"
-                        } else {
-                            "New since last visit"
-                        }),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(rule())
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme.info.opacity(0.14))
+                                .text_color(text_color)
+                                .child(if chat.read < last.id {
+                                    "Unread"
+                                } else {
+                                    "New since last visit"
+                                }),
+                        )
+                        .child(rule()),
                 )
             })
-            .child(
-                div()
+            .child({
+                let is_hit = self.find_hit == Some(msg.id);
+                let in_find = self.panel_is(PanelKind::Find);
+                let flash_color = theme.primary;
+                let seq = self.highlight_seq;
+                let row = div()
                     .flex()
                     .items_start()
                     .gap(px(if compact { 8. } else { 12. }))
+                    .rounded_md()
+                    .px_1()
+                    .mx(px(-4.))
                     .pt(px(if grouped {
                         1.
                     } else if compact {
@@ -533,13 +548,24 @@ impl Inbox {
                         8.
                     }))
                     .pb(px(if compact { 1. } else { 3. }))
-                    .when(self.find_hit == Some(msg.id), |r| r.bg(theme.accent))
+                    .when(is_hit && in_find, |r| r.bg(theme.accent))
                     .child(gutter)
                     .child(body)
                     .when(!gallery, |row| {
                         row.child(self.message_actions(chat, msg, cx))
-                    }),
-            )
+                    });
+                if is_hit && !in_find && self.flash_active {
+                    row.with_animation(
+                        ("jump-flash", seq),
+                        Animation::new(std::time::Duration::from_millis(950))
+                            .with_easing(|t| 1. - (1. - t).powi(2)),
+                        move |r, delta| r.bg(flash_color.opacity(0.28 * (1. - delta))),
+                    )
+                    .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            })
             .into_any_element()
     }
 

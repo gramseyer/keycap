@@ -74,6 +74,8 @@ pub struct Inbox {
     picker: Option<reactions::Picker>,
     frequent_reactions: Vec<String>,
     confirm_quit: bool,
+    #[cfg(target_os = "macos")]
+    titlebar_drag: bool,
     samples: Vec<Sample>,
     list_scroll: [UniformListScrollHandle; 3],
     reveal_active: bool,
@@ -85,13 +87,18 @@ pub struct Inbox {
     video: Option<media::Video>,
     avatars: avatars::Avatars,
     settings: Settings,
-    font_picker: Option<Entity<tools::FontPicker>>,
+    font_picker: Option<Entity<tools::SelectPicker>>,
+    light_theme_picker: Option<Entity<tools::SelectPicker>>,
+    dark_theme_picker: Option<Entity<tools::SelectPicker>>,
     panel: Option<Panel>,
     detail: detail::Detail,
     preview_scroll: ScrollHandle,
     tool_input: Entity<InputState>,
     _tool_events: Subscription,
     find_hit: Option<u32>,
+    highlight_seq: u64,
+    flash_active: bool,
+    _flash_timer: Option<Task<()>>,
     settings_error: Option<&'static str>,
     chats: Vec<Conversation>,
     selected: Option<String>,
@@ -170,6 +177,8 @@ impl Inbox {
             picker: None,
             frequent_reactions: Vec::new(),
             confirm_quit: false,
+            #[cfg(target_os = "macos")]
+            titlebar_drag: false,
             samples: Vec::new(),
             list_scroll: Default::default(),
             reveal_active: false,
@@ -182,18 +191,54 @@ impl Inbox {
             avatars: Default::default(),
             settings,
             font_picker: None,
+            light_theme_picker: None,
+            dark_theme_picker: None,
             panel: None,
             detail,
             preview_scroll: ScrollHandle::new(),
             tool_input,
             _tool_events: events,
             find_hit: None,
+            highlight_seq: 0,
+            flash_active: false,
+            _flash_timer: None,
             settings_error: None,
             chats,
             selected: None,
             focus,
             search,
             _changes: changes,
+        }
+    }
+
+    pub(super) fn flash_hit(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.find_hit = Some(id);
+        self.highlight_seq = self.highlight_seq.wrapping_add(1);
+        self.flash_active = true;
+        let seq = self.highlight_seq;
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1000));
+        self._flash_timer = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.highlight_seq == seq {
+                    s.flash_active = false;
+                    s._flash_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn readable_accent(color: Hsla, dark: bool) -> Hsla {
+        Hsla {
+            l: if dark {
+                color.l.max(0.68)
+            } else {
+                color.l.min(0.34)
+            },
+            ..color
         }
     }
 
@@ -392,20 +437,68 @@ impl Inbox {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn titlebar_drag(&self, el: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        use gpui_kit::component::InteractiveElementExt as _;
+        el.on_double_click(|_, window, _| window.titlebar_double_click())
+            .on_mouse_down_out(cx.listener(|s, _, _, _| s.titlebar_drag = false))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, window, _| {
+                    s.titlebar_drag = !window.default_prevented();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.titlebar_drag = false),
+            )
+            .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    s.titlebar_drag = false;
+                    return;
+                }
+                if s.titlebar_drag {
+                    s.titlebar_drag = false;
+                    cx.stop_active_drag(window);
+                    window.start_window_move();
+                }
+            }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn titlebar_drag(&self, el: Stateful<Div>, _cx: &Context<Self>) -> Stateful<Div> {
+        el
+    }
+
     fn thread(
         &self,
         chat: &Conversation,
         detail_overlay: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
         let drop_id = chat.id.clone();
         let name = chat.display_name(self.username.as_deref());
-        let title = div()
-            .id("thread")
-            .flex_1()
-            .min_w_0()
-            .mr_2()
+        let subtitle = if matches!(
+            self.status,
+            Status::Ready {
+                thread_offline: true
+            }
+        ) && self.selected.as_ref() == Some(&chat.id)
+        {
+            format!("Cached · {}", chat.topic)
+        } else if !chat.headline.is_empty() && chat.headline != chat.topic {
+            if chat.topic.is_empty() {
+                chat.headline.clone()
+            } else {
+                format!("{} · {}", chat.headline, chat.topic)
+            }
+        } else {
+            chat.topic.clone()
+        };
+        let title = self
+            .titlebar_drag(div().id("thread").flex_1().min_w_0().mr_2(), cx)
             .test_support()
             .aria_label(name.clone())
             .child(
@@ -415,19 +508,13 @@ impl Inbox {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name),
             )
-            .child(div().text_color(theme.muted_foreground).truncate().child(
-                if matches!(
-                    self.status,
-                    Status::Ready {
-                        thread_offline: true
-                    }
-                ) && self.selected.as_ref() == Some(&chat.id)
-                {
-                    format!("Cached · {}", chat.topic)
-                } else {
-                    chat.topic.clone()
-                },
-            ));
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(subtitle),
+            );
         div()
             .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
                 s.stage_files(&drop_id, files.paths().to_vec(), cx)
@@ -495,21 +582,6 @@ impl Inbox {
                                     inbox.toggle_details(window, cx)
                                 }),
                             ),
-                    )
-                    .when(
-                        self.selected.as_ref() == Some(&chat.id)
-                            && !self.history.is_following_tail(),
-                        |row| {
-                            row.child(
-                                Button::new("latest")
-                                    .small()
-                                    .ghost()
-                                    .label("↓")
-                                    .accessibility_label("Jump to latest")
-                                    .tooltip("Jump to latest")
-                                    .on_click(cx.listener(|s, _, _, cx| s.jump_latest(cx))),
-                            )
-                        },
                     ),
             )
             .when(
@@ -538,12 +610,56 @@ impl Inbox {
                                         .child(text),
                                 )
                             })
-                            .child(self.message_list(chat, cx))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.message_list(chat, cx))
+                                    .when(
+                                        self.selected.as_ref() == Some(&chat.id)
+                                            && !self.history.is_following_tail(),
+                                        |pane| {
+                                            let pill_right = if detail_overlay && self.detail.open {
+                                                px(296.)
+                                            } else {
+                                                px(20.)
+                                            };
+                                            pane.child(
+                                                div()
+                                                    .occlude()
+                                                    .absolute()
+                                                    .right(pill_right)
+                                                    .bottom_3()
+                                                    .overflow_hidden()
+                                                    .rounded_full()
+                                                    .bg(theme.popover)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .shadow_md()
+                                                    .child(
+                                                        Button::new("latest")
+                                                            .small()
+                                                            .ghost()
+                                                            .rounded(px(9999.))
+                                                            .label("↓ Latest")
+                                                            .accessibility_label("Jump to latest")
+                                                            .tooltip("Jump to latest")
+                                                            .on_click(cx.listener(
+                                                                |s, _, _, cx| s.jump_latest(cx),
+                                                            )),
+                                                    ),
+                                            )
+                                        },
+                                    ),
+                            )
                             .when(self.selected.as_ref() == Some(&chat.id), |view| {
                                 view.children(
                                     self.drafts
                                         .get(&chat.id)
-                                        .map(|draft| self.composer(chat, draft, cx)),
+                                        .map(|draft| self.composer(chat, draft, window, cx)),
                                 )
                             }),
                     )
@@ -720,19 +836,33 @@ impl Render for Inbox {
             Some(Panel::Sections { .. }) => view_panel.child(self.section_editor(cx)),
             Some(Panel::Settings) => view_panel.child(self.preferences(cx)),
             _ => match active {
-                Some(i) => view_panel.child(self.thread(&self.chats[i], detail_overlay, cx)),
+                Some(i) => {
+                    view_panel.child(self.thread(&self.chats[i], detail_overlay, window, cx))
+                }
                 None => view_panel.child(
                     div()
                         .flex_1()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme.muted_foreground)
-                        .child(if self.chats.is_empty() {
-                            self.notice(None).unwrap_or("No chats")
-                        } else {
-                            "No matching chats"
-                        }),
+                        .flex_col()
+                        .when(cfg!(target_os = "macos"), |el| {
+                            el.child(self.titlebar_drag(
+                                div().id("empty-titlebar").h(px(36.)).flex_shrink_0(),
+                                cx,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme.muted_foreground)
+                                .child(if self.chats.is_empty() {
+                                    self.notice(None).unwrap_or("No chats")
+                                } else {
+                                    "No matching chats"
+                                }),
+                        ),
                 ),
             },
         };
@@ -748,7 +878,9 @@ impl Render for Inbox {
             .size_full()
             .flex()
             .flex_col()
-            .when(self.confirm_quit, |root| root.child(self.quit_notice(cx)))
+            .when(self.confirm_quit, |root| {
+                root.child(self.quit_notice(window, cx))
+            })
             .child(view.min_h_0().flex_1())
             .children(self.picker_view(cx));
         #[cfg(target_os = "macos")]

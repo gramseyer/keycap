@@ -3,7 +3,7 @@ use crate::chat::Goal;
 use crate::settings::{ChatOrder, Grouping};
 use gpui_kit::component::Disableable;
 mod preferences;
-pub(super) use preferences::FontPicker;
+pub(super) use preferences::SelectPicker;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PanelKind {
@@ -330,7 +330,7 @@ impl Inbox {
                     .read_only
                     .then_some(crate::settings::SAVE_ERROR);
             }
-            self.open_font_picker(window, cx);
+            self.open_preferences_pickers(window, cx);
             self.focus.focus(window, cx)
         } else if panel == PanelKind::Attention {
             self.attention.selected = self
@@ -506,7 +506,7 @@ impl Inbox {
             .items_start()
             .pt(px(56.))
             .px_4()
-            .bg(gpui_kit::black().opacity(0.35))
+            .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.48 } else { 0.28 }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, w, cx| s.close_panel(w, cx)),
@@ -515,7 +515,7 @@ impl Inbox {
                 div()
                     .id("palette")
                     .test_support()
-                    .w(px(480.))
+                    .w(px(500.))
                     .max_w_full()
                     .max_h(px(420.))
                     .p_4()
@@ -525,8 +525,8 @@ impl Inbox {
                     .text_color(theme.popover_foreground)
                     .border_1()
                     .border_color(theme.border)
-                    .rounded_lg()
-                    .shadow_lg()
+                    .rounded_xl()
+                    .shadow_2xl()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -534,6 +534,7 @@ impl Inbox {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child("Commands")
                             .child(self.close_button(cx)),
                     )
@@ -551,27 +552,48 @@ impl Inbox {
                             .track_scroll(scroll)
                             .overflow_y_scroll()
                             .children(self.commands(cx).enumerate().map(|(i, (cmd, label))| {
+                                let selected = i == command_index;
                                 div()
                                     .id(("command", i))
                                     .role(Role::Button)
-                                    .aria_selected(i == command_index)
+                                    .aria_selected(selected)
                                     .test_support()
                                     .aria_label(label)
+                                    .relative()
                                     .mt_1()
-                                    .p_2()
+                                    .px_3()
+                                    .py_2()
                                     .rounded_md()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .when(i == command_index, |row| row.bg(cx.theme().accent))
-                                    .hover(|s| s.bg(cx.theme().muted))
+                                    .when(selected, |row| {
+                                        row.bg(cx.theme().accent).child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_1p5()
+                                                .bottom_1p5()
+                                                .w(px(2.5))
+                                                .rounded_full()
+                                                .bg(cx.theme().primary),
+                                        )
+                                    })
+                                    .when(!selected, |row| row.hover(|s| s.bg(cx.theme().muted)))
                                     .cursor_pointer()
                                     .child(div().flex_1().truncate().child(label))
                                     .when_some(command_shortcut(cmd), |row, keys| {
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(cx.theme().muted)
+                                                .border_1()
+                                                .border_color(cx.theme().border)
+                                                .font_family(cx.theme().mono_font_family.clone())
                                                 .text_xs()
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(keys),
@@ -1136,7 +1158,17 @@ impl Inbox {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::BOLD).child("Search all chats"))
+                    .child(
+                        self.titlebar_drag(
+                            div()
+                                .id("search-inbox-header")
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::BOLD),
+                            cx,
+                        )
+                        .child("Search all chats"),
+                    )
                     .child(self.close_button(cx)),
             )
             .child(
