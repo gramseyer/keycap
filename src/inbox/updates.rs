@@ -89,6 +89,7 @@ impl Inbox {
     pub(super) fn connect(&mut self, cx: &mut Context<Self>) {
         // Start the first read after subscription so no change can fall between them.
         self.reads.failed.clear();
+        self.detail.reset_members();
         self.identify(cx);
         self.timeline.loading_older = false;
         self.timeline.seek = None;
@@ -145,6 +146,12 @@ impl Inbox {
     pub(super) fn connection_label(&self) -> &'static str {
         if matches!(self.status, Status::Preview) {
             return "Offline preview · Sample chats";
+        }
+        if matches!(self.status, Status::Starting) {
+            return "Starting service…";
+        }
+        if self.backend.is_none() {
+            return "Service unavailable";
         }
         if self.updates.listener.is_none() {
             if self.updates.listener_error == Some(crate::rpc::SERVICE_STOPPED) {
@@ -404,8 +411,7 @@ impl Inbox {
         let ids: Vec<String> = chats
             .iter()
             .filter(|c| {
-                !c.muted
-                    && !self.watching_tail(&c.id, cx)
+                !self.watching_tail(&c.id, cx)
                     && self.settings.signals_unread(c)
                     && current
                         .get(&c.id)
@@ -439,13 +445,45 @@ impl Inbox {
                             .notify_since
                             .insert(chat.id.clone(), chat.latest);
                     }
-                } else if !offline && self.settings.notifications && self.has_composer() {
-                    self.notify_unread(&chats, cx);
+                } else {
+                    // Advance notification baselines for muted chats so unmuting later
+                    // does not fire stale Needs-me notifications for old messages.
+                    for chat in &chats {
+                        if chat.muted {
+                            let entry = self
+                                .updates
+                                .notify_since
+                                .entry(chat.id.clone())
+                                .or_insert(0);
+                            *entry = (*entry).max(chat.latest);
+                        }
+                    }
+                    if !offline && self.settings.notifications && self.has_composer() {
+                        self.notify_unread(&chats, cx);
+                    }
                 }
                 if self.inbox_offline && !offline {
                     self.reads.failed.clear();
                 }
                 self.inbox_offline = offline;
+                self.detail
+                    .members_loaded
+                    .retain(|id| chats.iter().any(|c| c.id == *id));
+                // Preserve fetched team channel participants across inbox refreshes
+                // (Keybase omits team participants in getInboxAndUnboxUILocal).
+                let old_participants: HashMap<String, Vec<crate::chat::Participant>> = self
+                    .chats
+                    .iter_mut()
+                    .filter(|c| !c.participants.is_empty())
+                    .map(|c| (c.id.clone(), std::mem::take(&mut c.participants)))
+                    .collect();
+                for chat in &mut chats {
+                    if chat.participants.is_empty()
+                        && let Some(prev) = old_participants.get(&chat.id)
+                    {
+                        chat.participants = prev.clone();
+                    }
+                }
                 if let Some(id) = &self.selected {
                     if let Some(new) = chats.iter_mut().find(|chat| chat.id == *id) {
                         let old = self.chats.iter_mut().find(|chat| chat.id == *id).unwrap();
@@ -793,6 +831,27 @@ mod tests {
                 view.read(cx).updates.last_notification.as_deref(),
                 Some("New messages in forge #builds")
             );
+            // Messages arriving while a chat is muted advance notify_since so unmuting
+            // does not notify for old mentions.
+            view.update(cx, |inbox, cx| {
+                inbox.updates.last_notification = None;
+                let mut muted_inbox = preview::conversations();
+                let builds = muted_inbox.iter_mut().find(|c| c.id == "builds").unwrap();
+                builds.muted = true;
+                builds.read = 4;
+                builds.latest = 12;
+                inbox.apply(Ok(Page::Inbox(muted_inbox, false)), false, cx);
+                assert_eq!(inbox.updates.notify_since.get("builds").copied(), Some(12));
+                // Unmuting and discovering a mention at message 11 must not notify.
+                let mut unmuted_inbox = preview::conversations();
+                let builds = unmuted_inbox.iter_mut().find(|c| c.id == "builds").unwrap();
+                builds.muted = false;
+                builds.read = 4;
+                builds.latest = 12;
+                inbox.apply(Ok(Page::Inbox(unmuted_inbox, false)), false, cx);
+                inbox.notify_needs_me_hit("builds", 11, cx);
+                assert!(inbox.updates.notify_pending.is_empty());
+            });
         })
         .unwrap();
     }
