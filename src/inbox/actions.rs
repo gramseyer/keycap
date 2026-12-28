@@ -425,6 +425,45 @@ impl Inbox {
                         .child(button("delete", "Delete…", Some(Mode::ConfirmDelete)).ghost())
                     }),
             );
+            if let Some(msg) = selected_msg {
+                let items =
+                    crate::media::Item::for_message(msg, self.settings.repository_for(&chat.id));
+                for (index, item) in items.into_iter().enumerate() {
+                    let Some((repo, number)) = self.manual_github(chat, &item) else {
+                        continue;
+                    };
+                    if self.media.state(&item, &self.settings).is_some() {
+                        continue;
+                    }
+                    let id = chat.id.clone();
+                    let label = format!("Preview once · GitHub · {repo}#{number}");
+                    let preview = Button::new(("preview-once", index))
+                        .small()
+                        .ghost()
+                        .max_w_full()
+                        .accessibility_label(label)
+                        .child(div().flex_shrink_0().child("Preview once"))
+                        .child(div().min_w_0().truncate().child(repo.to_owned()))
+                        .child(
+                            div()
+                                .id("preview-number")
+                                .test_support()
+                                .flex_shrink_0()
+                                .child(format!("#{number}")),
+                        )
+                        .tooltip(format!(
+                            "Fetch {repo}#{number} from GitHub without changing channel settings"
+                        ))
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            s.set_mode(&id, None, window, cx);
+                            if s.media.collapsed(&item) {
+                                s.media.toggle_preview(&item);
+                            }
+                            s.dispatch_media(&id, item.clone(), super::media::Intent::Once, cx);
+                        }));
+                    panel = panel.child(div().flex().justify_start().child(preview));
+                }
+            }
         }
         if target.mode == Mode::ConfirmDelete {
             let id = chat.id.clone();
