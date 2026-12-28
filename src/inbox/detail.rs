@@ -234,6 +234,7 @@ impl Inbox {
         &self,
         chat: &Conversation,
         overlay: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
@@ -300,6 +301,12 @@ impl Inbox {
         let loading_members = self.detail.members_loading.as_deref() == Some(chat.id.as_str());
         let members_error = self.detail.members_error;
 
+        let repo_focused = self
+            .detail
+            .repo_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         div()
             .id("detail-pane")
             .test_support()
@@ -318,21 +325,30 @@ impl Inbox {
             .flex()
             .flex_col()
             .border_l_1()
-            .border_color(theme.border)
+            .border_color(if repo_focused {
+                theme.ring
+            } else {
+                theme.border
+            })
             .bg(theme.background)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(super::panel_label(kind_label, cx).min_w_0().truncate())
+                super::top_rail(cx)
+                    .child(
+                        self.titlebar_drag(
+                            div()
+                                .id("detail-header")
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0(),
+                            cx,
+                        )
+                        .child(super::panel_label(kind_label, cx).min_w_0().truncate()),
+                    )
                     .child(
                         Button::new("close-details")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .label("Close")
                             .on_click(cx.listener(|s, _, w, cx| s.close_details(w, cx))),

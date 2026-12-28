@@ -93,6 +93,7 @@ enum Command {
     Switch,
     Search,
     SearchInbox,
+    ToggleSidebar,
     Details,
     Preferences,
     Sections,
@@ -116,6 +117,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Switch, "Switch conversation"),
     (Command::Search, "Find a message"),
     (Command::SearchInbox, "Search across all conversations"),
+    (Command::ToggleSidebar, "Toggle conversation sidebar"),
     (Command::Details, "Toggle conversation inspector"),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
@@ -170,6 +172,13 @@ fn command_shortcut(cmd: Command) -> Option<&'static str> {
                 "⌘Shift+F"
             } else {
                 "Ctrl+Shift+F"
+            }
+        }
+        Command::ToggleSidebar => {
+            if mac {
+                "⌘B"
+            } else {
+                "Ctrl+B"
             }
         }
         Command::Details => {
@@ -284,6 +293,7 @@ impl Inbox {
             return;
         }
         if panel == PanelKind::Find {
+            self.timeline.cursor = None;
             let Some(chat) = self.active_chat(cx) else {
                 return;
             };
@@ -341,7 +351,7 @@ impl Inbox {
             self.focus.focus(window, cx);
             self.load_summaries(cx);
         } else if panel == PanelKind::Feeds {
-            self.search.read(cx).focus_handle(cx).focus(window, cx)
+            self.focus_sidebar_search(window, cx);
         } else {
             self.tool_input.read(cx).focus_handle(cx).focus(window, cx)
         }
@@ -364,7 +374,7 @@ impl Inbox {
 
     pub(super) fn close_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         Button::new("close-panel")
-            .small()
+            .xsmall()
             .ghost()
             .label("Close")
             .on_click(cx.listener(|s, _, w, cx| s.close_panel(w, cx)))
@@ -429,6 +439,7 @@ impl Inbox {
             Command::Preferences => self.show_panel(PanelKind::Settings, window, cx),
             Command::Search => self.show_panel(PanelKind::Find, window, cx),
             Command::SearchInbox => self.show_panel(PanelKind::SearchInbox, window, cx),
+            Command::ToggleSidebar => self.toggle_sidebar(window, cx),
             Command::Details => self.toggle_details(window, cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
@@ -467,7 +478,7 @@ impl Inbox {
             Command::Next | Command::Previous => {
                 self.step(matches!(cmd, Command::Previous), window, cx)
             }
-            Command::Switch => self.search.read(cx).focus_handle(cx).focus(window, cx),
+            Command::Switch => self.focus_sidebar_search(window, cx),
         }
     }
 
@@ -488,6 +499,7 @@ impl Inbox {
         self.history.set_follow_mode(FollowMode::Tail);
         self.preview_scroll.scroll_to_bottom();
         self.find_hit = None;
+        self.timeline.cursor = None;
         cx.notify();
     }
 
@@ -535,8 +547,7 @@ impl Inbox {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Commands")
+                            .child(super::panel_label("Commands", cx))
                             .child(self.close_button(cx)),
                     )
                     .child(
@@ -574,10 +585,9 @@ impl Inbox {
                                             div()
                                                 .absolute()
                                                 .left_0()
-                                                .top_1p5()
-                                                .bottom_1p5()
-                                                .w(px(2.5))
-                                                .rounded_full()
+                                                .top_0p5()
+                                                .bottom_0p5()
+                                                .w(px(2.))
                                                 .bg(cx.theme().primary),
                                         )
                                     })
@@ -590,7 +600,7 @@ impl Inbox {
                                                 .flex_shrink_0()
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .rounded_sm()
+                                                .rounded(cx.theme().radius)
                                                 .bg(cx.theme().muted)
                                                 .border_1()
                                                 .border_color(cx.theme().border)
@@ -611,7 +621,13 @@ impl Inbox {
                                 .text_color(theme.muted_foreground)
                                 .child("No matching commands"),
                         )
-                    }),
+                    })
+                    .with_animation(
+                        "palette-open",
+                        Animation::new(std::time::Duration::from_millis(110))
+                            .with_easing(|t| 1. - (1. - t).powi(3)),
+                        |el, delta| el.opacity(0.65 + 0.35 * delta).mt(px(6. * (1. - delta))),
+                    ),
             )
     }
 
@@ -649,7 +665,7 @@ impl Inbox {
         }
     }
 
-    fn hit_index(&self, chat: &Conversation) -> Option<usize> {
+    pub(super) fn hit_index(&self, chat: &Conversation) -> Option<usize> {
         let id = self.find_hit?;
         // Hits follow the thread's ascending message IDs.
         self.find_hits()
@@ -667,10 +683,16 @@ impl Inbox {
             cx.notify();
             return;
         }
-        let index = match self.hit_index(chat) {
+        // A minimap jump can land between hits. Enter moves toward older messages.
+        let index = match self.find_hit {
             None => hits.len() - 1,
-            Some(i) if backwards => (i + 1) % hits.len(),
-            Some(i) => (i + hits.len() - 1) % hits.len(),
+            Some(id) if backwards => {
+                hits.partition_point(|&i| chat.messages[i].id <= id) % hits.len()
+            }
+            Some(id) => {
+                let before = hits.partition_point(|&i| chat.messages[i].id < id);
+                (before + hits.len() - 1) % hits.len()
+            }
         };
         let i = hits[index];
         let row = self.timeline.galleries.row(i);
@@ -1054,7 +1076,11 @@ impl Inbox {
         cx.notify();
     }
 
-    pub(super) fn search_inbox_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn search_inbox_panel(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let Some(Panel::SearchInbox {
             query,
             hits,
@@ -1128,6 +1154,7 @@ impl Inbox {
             selected,
             scroll,
             has_query,
+            window,
             cx,
         )
     }
@@ -1141,6 +1168,7 @@ impl Inbox {
         selected: usize,
         scroll: &ScrollHandle,
         has_query: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -1152,62 +1180,51 @@ impl Inbox {
             .min_w_0()
             .flex()
             .flex_col()
-            .p_4()
-            .gap_2()
+            .child(self.panel_rail("search-inbox-header", "Search all chats", window, cx))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        self.titlebar_drag(
-                            div()
-                                .id("search-inbox-header")
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::BOLD),
-                            cx,
-                        )
-                        .child("Search all chats"),
-                    )
-                    .child(self.close_button(cx)),
-            )
-            .child(
-                div().text_xs().text_color(muted).child(
-                    "Search message history across conversations. Filters: from:user, to:user, before:date, after:date. ↑/↓ select, Enter jumps.",
-                ),
-            )
-            .child(
-                Input::new(&self.tool_input)
-                    .id("search-inbox-query")
-                    .aria_label("Search all chats"),
-            )
-            .when(!status.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .id("search-inbox-status")
-                        .role(Role::Status)
-                        .test_support()
-                        .aria_label(status.clone())
-                        .text_xs()
-                        .text_color(if is_error { theme.danger } else { muted })
-                        .child(status),
-                )
-            })
-            .child(
-                div()
-                    .id("search-inbox-results")
                     .flex_1()
                     .min_h_0()
-                    .track_scroll(scroll)
-                    .overflow_y_scroll()
-                    .children(hits.iter().enumerate().map(|(i, hit)| {
-                        let conv_label = self
-                            .chat(&hit.conv_id)
-                            .map(|c| c.display_name(self.username.as_deref()))
-                            .unwrap_or_else(|| hit.conv_name.clone());
-                        let conv_id = hit.conv_id.clone();
-                        let msg_id = hit.msg_id;
+                    .flex()
+                    .flex_col()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        div().text_xs().text_color(muted).child(
+                            "Search message history across conversations. Filters: from:user, to:user, before:date, after:date. ↑/↓ select, Enter jumps.",
+                        ),
+                    )
+                    .child(
+                        Input::new(&self.tool_input)
+                            .id("search-inbox-query")
+                            .aria_label("Search all chats"),
+                    )
+                    .when(!status.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .id("search-inbox-status")
+                                .role(Role::Status)
+                                .test_support()
+                                .aria_label(status.clone())
+                                .text_xs()
+                                .text_color(if is_error { theme.danger } else { muted })
+                                .child(status),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("search-inbox-results")
+                            .flex_1()
+                            .min_h_0()
+                            .track_scroll(scroll)
+                            .overflow_y_scroll()
+                            .children(hits.iter().enumerate().map(|(i, hit)| {
+                                let conv_label = self
+                                    .chat(&hit.conv_id)
+                                    .map(|c| c.display_name(self.username.as_deref()))
+                                    .unwrap_or_else(|| hit.conv_name.clone());
+                                let conv_id = hit.conv_id.clone();
+                                let msg_id = hit.msg_id;
                         div()
                             .id(("search-hit", i))
                             .role(Role::Button)
@@ -1263,6 +1280,7 @@ impl Inbox {
                                 .child("Type a word or phrase to search across all conversations."),
                         )
                     }),
+                ),
             )
     }
 }
@@ -1272,6 +1290,66 @@ mod tests {
     use super::{Inbox, PanelKind};
     use crate::{init, preview};
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn find_minimap_marker_keeps_keyboard_navigation(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.press("k", cx);
+            assert!(entity.read(cx).timeline.cursor.is_some());
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-f"
+                } else {
+                    "ctrl-f"
+                },
+                cx,
+            );
+            assert!(entity.read(cx).timeline.cursor.is_none());
+            w.input("page", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("find-status").label(), Some("3 of 3"));
+            let height = w.find("timeline-minimap").bounds().size.height;
+            w.click_at("timeline-minimap", gpui_kit::point(px(5.), height / 2.), cx);
+            assert_eq!(entity.read(cx).find_hit, Some(3));
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            assert_eq!(w.find("find-status").label(), Some("1 of 3"));
+            // The first message is older than every match. Shift+Enter picks the nearest newer hit.
+            w.click_at("timeline-minimap", gpui_kit::point(px(5.), px(6.)), cx);
+            assert_eq!(entity.read(cx).find_hit, Some(1));
+            entity.update(cx, |inbox, cx| {
+                inbox.selected = Some("api".into());
+                let page = crate::chat::ThreadPage {
+                    messages: preview::conversations().remove(0).messages,
+                    newest: 5,
+                    events: 5,
+                    next: None,
+                    offline: false,
+                };
+                inbox.accept_history(page, cx);
+            });
+            w.press("shift-enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, _| {
+            assert_eq!(w.find("find-status").label(), Some("1 of 3"));
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn command_keys_search_and_settings(cx: &mut TestAppContext) {
@@ -1350,7 +1428,7 @@ mod tests {
             assert!(entity.read(cx).panel_is(PanelKind::Find));
             window.press("escape", cx);
             assert!(entity.read(cx).panel.is_none());
-            window.click("settings", cx);
+            window.click("kb-settings", cx);
             assert!(entity.read(cx).panel_is(PanelKind::Settings));
             assert_eq!(
                 window.find("Compact spacing").label(),

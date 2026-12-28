@@ -31,6 +31,10 @@ pub(super) struct Target {
 }
 
 impl Target {
+    pub fn is_message(&self, id: u32) -> bool {
+        self.id == id
+    }
+
     pub fn request(&self, id: &str, body: String) -> Option<Request> {
         let action = match self.mode {
             Mode::Reply => Action::Reply(self.id, body),
@@ -45,18 +49,21 @@ impl Target {
 }
 
 impl Inbox {
-    fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) {
-        let Some(draft) = self.drafts.get(id) else {
-            return;
-        };
-        if !self.can_act(id, draft) || draft.composing_response() {
-            return;
+    pub(super) fn can_choose(&self, id: &str) -> bool {
+        self.drafts
+            .get(id)
+            .is_some_and(|draft| self.can_act(id, draft) && !draft.composing_response())
+    }
+
+    pub(super) fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) -> bool {
+        if !self.can_choose(id) {
+            return false;
         }
         let Some(message) = self
             .chat(id)
             .and_then(|c| c.messages.iter().find(|m| m.id == target))
         else {
-            return;
+            return false;
         };
         let label = excerpt(&message.author, &message.body);
         self.drafts.get_mut(id).unwrap().target = Some(Target {
@@ -67,6 +74,7 @@ impl Inbox {
             confirm_discard: false,
         });
         cx.notify();
+        true
     }
 
     pub(super) fn message_actions(
@@ -79,10 +87,7 @@ impl Inbox {
         let target = msg.id;
         let visible = msg.can_react() && self.has_composer();
         div().flex_shrink_0().when(visible, |row| {
-            let disabled = !self
-                .drafts
-                .get(&id)
-                .is_some_and(|d| self.can_act(&id, d) && !d.composing_response());
+            let disabled = !self.can_choose(&id);
             row.child(
                 Button::new("message-actions")
                     .ghost()
@@ -91,7 +96,9 @@ impl Inbox {
                     .icon(IconName::Ellipsis)
                     .tooltip("Message actions")
                     .disabled(disabled)
-                    .on_click(cx.listener(move |inbox, _, _, cx| inbox.choose(&id, target, cx))),
+                    .on_click(cx.listener(move |inbox, _, _, cx| {
+                        inbox.choose(&id, target, cx);
+                    })),
             )
         })
     }
@@ -167,7 +174,7 @@ impl Inbox {
         self.dispatch(id, request, None, window, cx);
     }
 
-    fn set_mode(
+    pub(super) fn set_mode(
         &mut self,
         id: &str,
         mode: Option<Mode>,

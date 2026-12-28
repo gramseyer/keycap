@@ -75,7 +75,45 @@ fn panel_label(label: &str, cx: &App) -> Div {
         .child(label.to_ascii_uppercase())
 }
 
-const WIDE_KEYBIND_BAR: Pixels = px(880.);
+const WIDE_KEYBIND_BAR_REMS: f32 = 55.;
+pub(super) const TOP_RAIL_HEIGHT: Pixels = px(36.);
+
+pub(super) fn top_rail(cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .h(TOP_RAIL_HEIGHT)
+        .flex_shrink_0()
+        .px_3()
+        .bg(theme.title_bar)
+        .border_b_1()
+        .border_color(theme.title_bar_border)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+}
+
+pub(super) fn status_chip(text: impl Into<SharedString>, color: Option<Hsla>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let fg = color
+        .map(|c| Inbox::readable_accent(c, theme.is_dark()))
+        .unwrap_or(theme.muted_foreground);
+    let border = color.map(|c| c.opacity(0.4)).unwrap_or(theme.border);
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py(px(1.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(border)
+        .bg(theme.muted)
+        .font_family(theme.mono_font_family.clone())
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .text_color(fg)
+        .child(text.into())
+}
 
 struct ContextMenuPopup {
     popup: Entity<component::menu::PopupMenu>,
@@ -98,6 +136,8 @@ pub struct Inbox {
     context_menu: Option<ContextMenuPopup>,
     frequent_reactions: Vec<String>,
     confirm_quit: bool,
+    sidebar_collapsed: bool,
+    copied_notice: Option<Task<()>>,
     #[cfg(target_os = "macos")]
     titlebar_drag: bool,
     samples: Vec<Sample>,
@@ -202,6 +242,8 @@ impl Inbox {
             context_menu: None,
             frequent_reactions: Vec::new(),
             confirm_quit: false,
+            sidebar_collapsed: false,
+            copied_notice: None,
             #[cfg(target_os = "macos")]
             titlebar_drag: false,
             samples: Vec::new(),
@@ -234,6 +276,113 @@ impl Inbox {
             search,
             _changes: changes,
         }
+    }
+
+    pub(super) fn flash_copied(&mut self, cx: &mut Context<Self>) {
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1500));
+        self.copied_notice = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |s, cx| {
+                s.copied_notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        if self.sidebar_collapsed && self.search.read(cx).focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
+        }
+        self.history.remeasure();
+        cx.notify();
+    }
+
+    pub(super) fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_collapsed {
+            self.sidebar_collapsed = false;
+            self.history.remeasure();
+            cx.notify();
+        }
+        self.search.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    pub(super) fn sidebar_reopen_button(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.sidebar_collapsed {
+            return None;
+        }
+        let theme = cx.theme();
+        let mac_inset = cfg!(target_os = "macos") && !self.confirm_quit && !window.is_fullscreen();
+        let unread_chats = self
+            .chats
+            .iter()
+            .filter(|c| self.settings.signals_unread(c))
+            .count();
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(mac_inset, |el| el.pl(px(64.)))
+                .child(
+                    Button::new("toggle-sidebar")
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .tab_stop(false)
+                        .icon(IconName::PanelLeftOpen)
+                        .accessibility_label("Show sidebar")
+                        .tooltip(if cfg!(target_os = "macos") {
+                            "Show sidebar · ⌘B"
+                        } else {
+                            "Show sidebar · Ctrl+B"
+                        })
+                        .on_click(
+                            cx.listener(|inbox, _, window, cx| inbox.toggle_sidebar(window, cx)),
+                        ),
+                )
+                .when(unread_chats > 0, |el| {
+                    el.child(status_chip(
+                        format!("{unread_chats} UNREAD"),
+                        Some(theme.info),
+                        cx,
+                    ))
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn panel_rail(
+        &self,
+        id: &'static str,
+        label: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        top_rail(cx)
+            .children(self.sidebar_reopen_button(window, cx))
+            .child(
+                self.titlebar_drag(
+                    div()
+                        .id(id)
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0(),
+                    cx,
+                )
+                .child(panel_label(label, cx)),
+            )
+            .child(self.close_button(cx))
     }
 
     pub(super) fn flash_hit(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -311,6 +460,7 @@ impl Inbox {
             return;
         }
         self.picker = None;
+        self.timeline.cursor = None;
         self.reads.failed.remove(&id);
         if self.reads.suppressed.as_deref() != Some(id.as_str()) {
             self.reads.suppressed = None;
@@ -593,15 +743,13 @@ impl Inbox {
         let theme = cx.theme();
         let drop_id = chat.id.clone();
         let name = chat.display_name(self.username.as_deref());
-        let subtitle = if matches!(
+        let offline = matches!(
             self.status,
             Status::Ready {
                 thread_offline: true
             }
-        ) && self.selected.as_ref() == Some(&chat.id)
-        {
-            format!("Cached · {}", chat.topic)
-        } else if !chat.headline.is_empty() && chat.headline != chat.topic {
+        ) && self.selected.as_ref() == Some(&chat.id);
+        let subtitle = if !chat.headline.is_empty() && chat.headline != chat.topic {
             if chat.topic.is_empty() {
                 chat.headline.clone()
             } else {
@@ -610,183 +758,252 @@ impl Inbox {
         } else {
             chat.topic.clone()
         };
-        let title = self
-            .titlebar_drag(div().id("thread").flex_1().min_w_0().mr_2(), cx)
-            .test_support()
-            .aria_label(name.clone())
-            .child(
-                div()
-                    .truncate()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .when(!subtitle.is_empty(), |title| {
-                title.child(
+        let is_channel = chat.kind == crate::chat::ChatKind::Channel;
+        let heading = {
+            let mut row = div()
+                .flex()
+                .items_baseline()
+                .gap_1p5()
+                .min_w_0()
+                .overflow_hidden();
+            if is_channel && let Some((team, channel)) = name.split_once(" #") {
+                row = row
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(relative(0.65))
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("#{channel}")),
+                    )
+                    .child(metadata(cx).min_w_0().truncate().child(team.to_owned()));
+            } else {
+                row = row.child(
                     div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name.clone()),
+                );
+            }
+            row.when(!subtitle.is_empty(), |row| {
+                row.child(metadata(cx).flex_shrink_0().child("·")).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(subtitle),
+                        .child(subtitle.clone()),
                 )
-            });
+            })
+        };
+        let title_hint = if subtitle.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} · {subtitle}")
+        };
+        let title = self
+            .titlebar_drag(
+                div()
+                    .id("thread")
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .mr_1(),
+                cx,
+            )
+            .test_support()
+            .aria_label(name)
+            .tooltip(move |window, cx| {
+                component::tooltip::Tooltip::new(title_hint.clone()).build(window, cx)
+            })
+            .child(heading);
+        let quiet = self.settings.quiet.contains(&chat.id);
+        let channel_repo = self.settings.repository_for(&chat.id);
+        let show_repo_chip = is_channel
+            && !channel_repo.is_empty()
+            && !show_header_find
+            && !(self.detail.open && !detail_overlay);
+        let minimap = self.timeline_minimap(chat, cx);
+        let has_minimap = minimap.is_some();
+        let timeline_focused =
+            self.focus.is_focused(window) && self.panel.is_none() && self.timeline.cursor.is_some();
         div()
             .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
                 s.stage_files(&drop_id, files.paths().to_vec(), cx)
             }))
+            .relative()
             .flex_1()
             .min_w_0()
+            .h_full()
             .flex()
-            .flex_col()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(title)
-                    .gap_1()
-                    .when(!self.settings.keybind_bar, |row| {
-                        row.child(self.link_telemetry(cx))
-                    })
-                    .when(
-                        self.selected.as_ref() == Some(&chat.id) && self.timeline.next.is_some(),
-                        |row| {
-                            row.child(
-                                Button::new("older")
-                                    .ghost()
-                                    .small()
-                                    .label(if self.timeline.loading_older {
-                                        "Loading…"
-                                    } else if self.timeline.older_error {
-                                        "Retry older"
-                                    } else {
-                                        "Older"
-                                    })
-                                    .on_click(cx.listener(|inbox, _, _, cx| inbox.older(cx))),
-                            )
-                        },
-                    )
-                    .when(show_header_find, |row| {
-                        row.child(
-                            Button::new("find-message")
-                                .ghost()
-                                .small()
-                                .label(if cfg!(target_os = "macos") {
-                                    "Find  ⌘F"
-                                } else {
-                                    "Find  Ctrl+F"
-                                })
-                                .tooltip("Find messages in this chat")
-                                .on_click(cx.listener(|inbox, _, window, cx| {
-                                    inbox.show_panel(PanelKind::Find, window, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-details")
-                            .ghost()
-                            .small()
-                            .selected(self.detail.open)
-                            .label("Inspector")
-                            .tooltip(if cfg!(target_os = "macos") {
-                                "Channel details and settings  ⌘."
-                            } else {
-                                "Channel details and settings  Ctrl+."
-                            })
-                            .on_click(
-                                cx.listener(|inbox, _, window, cx| {
-                                    inbox.toggle_details(window, cx)
-                                }),
-                            ),
-                    ),
-            )
-            .when(
-                self.panel_is(PanelKind::Find) && self.showing_thread(cx),
-                |v| v.child(self.find_bar(chat, cx)),
-            )
-            .child(
-                div()
-                    .relative()
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .flex()
+                    .flex_col()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .when_some(self.notice(Some(chat)), |view, text| {
-                                view.child(
-                                    div()
-                                        .px_4()
-                                        .pt_2()
-                                        .text_color(theme.muted_foreground)
-                                        .child(text),
+                        top_rail(cx)
+                            .when(timeline_focused, |rail| rail.border_color(theme.primary))
+                            .children(self.sidebar_reopen_button(window, cx))
+                            .child(title)
+                            .when(offline, |row| {
+                                row.child(status_chip("CACHED", Some(theme.warning), cx))
+                            })
+                            .when(chat.muted, |row| row.child(status_chip("MUTED", None, cx)))
+                            .when(quiet, |row| row.child(status_chip("QUIET", None, cx)))
+                            .when(show_repo_chip, |row| {
+                                row.child(
+                                    status_chip(channel_repo.to_owned(), None, cx)
+                                        .max_w(px(140.))
+                                        .truncate(),
+                                )
+                            })
+                            .when(!self.settings.keybind_bar, |row| {
+                                row.child(self.link_telemetry(cx))
+                            })
+                            .when(
+                                self.selected.as_ref() == Some(&chat.id)
+                                    && self.timeline.next.is_some(),
+                                |row| {
+                                    row.child(
+                                        Button::new("older")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if self.timeline.loading_older {
+                                                "Loading…"
+                                            } else if self.timeline.older_error {
+                                                "Retry older"
+                                            } else {
+                                                "Older"
+                                            })
+                                            .on_click(
+                                                cx.listener(|inbox, _, _, cx| inbox.older(cx)),
+                                            ),
+                                    )
+                                },
+                            )
+                            .when(show_header_find, |row| {
+                                row.child(
+                                    Button::new("find-message")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if cfg!(target_os = "macos") {
+                                            "Find  ⌘F"
+                                        } else {
+                                            "Find  Ctrl+F"
+                                        })
+                                        .tooltip("Find messages in this chat")
+                                        .on_click(cx.listener(|inbox, _, window, cx| {
+                                            inbox.show_panel(PanelKind::Find, window, cx)
+                                        })),
                                 )
                             })
                             .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(self.message_list(chat, cx))
-                                    .when(
-                                        self.selected.as_ref() == Some(&chat.id)
-                                            && !self.history.is_following_tail(),
-                                        |pane| {
-                                            let pill_right = if detail_overlay && self.detail.open {
-                                                detail::WIDTH + px(16.)
-                                            } else {
-                                                px(20.)
-                                            };
-                                            pane.child(
-                                                div()
-                                                    .occlude()
-                                                    .absolute()
-                                                    .right(pill_right)
-                                                    .bottom_3()
-                                                    .overflow_hidden()
-                                                    .rounded_full()
-                                                    .bg(theme.popover)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .when(theme.shadow, |el| el.shadow_md())
-                                                    .child(
-                                                        Button::new("latest")
-                                                            .small()
-                                                            .ghost()
-                                                            .rounded(px(9999.))
-                                                            .label("↓ Latest")
-                                                            .accessibility_label("Jump to latest")
-                                                            .tooltip("Jump to latest")
-                                                            .on_click(cx.listener(
-                                                                |s, _, _, cx| s.jump_latest(cx),
-                                                            )),
+                                Button::new("toggle-details")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.detail.open)
+                                    .label("Inspector")
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        "Channel details and settings  ⌘."
+                                    } else {
+                                        "Channel details and settings  Ctrl+."
+                                    })
+                                    .on_click(cx.listener(|inbox, _, window, cx| {
+                                        inbox.toggle_details(window, cx)
+                                    })),
+                            ),
+                    )
+                    .when(
+                        self.panel_is(PanelKind::Find) && self.showing_thread(cx),
+                        |v| v.child(self.find_bar(chat, cx)),
+                    )
+                    .when_some(self.notice(Some(chat)), |view, text| {
+                        view.child(
+                            div()
+                                .px_4()
+                                .pt_2()
+                                .text_color(theme.muted_foreground)
+                                .child(text),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(self.message_list(chat, cx))
+                            .children(minimap)
+                            .when(
+                                self.selected.as_ref() == Some(&chat.id)
+                                    && !self.history.is_following_tail(),
+                                |pane| {
+                                    let base_right = if has_minimap { px(24.) } else { px(16.) };
+                                    let pill_right = if detail_overlay && self.detail.open {
+                                        detail::WIDTH + base_right
+                                    } else {
+                                        base_right
+                                    };
+                                    pane.child(
+                                        div()
+                                            .occlude()
+                                            .absolute()
+                                            .right(pill_right)
+                                            .bottom_3()
+                                            .overflow_hidden()
+                                            .rounded(theme.radius)
+                                            .bg(theme.popover)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .when(theme.shadow, |el| el.shadow_md())
+                                            .child(
+                                                Button::new("latest")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .rounded(theme.radius)
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .label("↓ LATEST")
+                                                    .accessibility_label("Jump to latest")
+                                                    .tooltip("Jump to latest")
+                                                    .on_click(
+                                                        cx.listener(|s, _, _, cx| {
+                                                            s.jump_latest(cx)
+                                                        }),
                                                     ),
                                             )
-                                        },
-                                    ),
-                            )
-                            .when(self.selected.as_ref() == Some(&chat.id), |view| {
-                                view.children(
-                                    self.drafts
-                                        .get(&chat.id)
-                                        .map(|draft| self.composer(chat, draft, window, cx)),
-                                )
-                            }),
+                                            .with_animation(
+                                                "latest-reveal",
+                                                Animation::new(std::time::Duration::from_millis(
+                                                    110,
+                                                ))
+                                                .with_easing(|t| 1. - (1. - t).powi(3)),
+                                                |el, delta| {
+                                                    el.opacity(delta).mb(px(-4. * (1. - delta)))
+                                                },
+                                            ),
+                                    )
+                                },
+                            ),
                     )
-                    .when(self.detail.open, |row| {
-                        row.child(self.detail_pane(chat, detail_overlay, cx))
+                    .when(self.selected.as_ref() == Some(&chat.id), |view| {
+                        view.children(
+                            self.drafts
+                                .get(&chat.id)
+                                .map(|draft| self.composer(chat, draft, window, cx)),
+                        )
                     }),
             )
+            .when(self.detail.open, |row| {
+                row.child(self.detail_pane(chat, detail_overlay, window, cx))
+            })
     }
 
     fn link_telemetry(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -847,14 +1064,46 @@ impl Inbox {
                     cx.listener(|s, _, window, cx| s.refresh(&crate::Refresh, window, cx)),
                 )
             })
-            .child(div().size(px(6.)).flex_shrink_0().rounded(px(1.)).bg(dot))
+            .child(if state.tone == updates::LinkTone::Syncing {
+                div()
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded(px(1.))
+                    .bg(dot)
+                    .with_animation(
+                        "telemetry-pulse",
+                        Animation::new(std::time::Duration::from_millis(900))
+                            .repeat()
+                            .with_max_fps(15.)
+                            .with_easing(|t| {
+                                let wave = if t < 0.5 { t * 2. } else { (1. - t) * 2. };
+                                1. - 0.65 * wave
+                            }),
+                        |el, delta| el.opacity(delta),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded(px(1.))
+                    .bg(dot)
+                    .into_any_element()
+            })
             .child(div().line_height(px(11.)).child(display))
     }
 
-    fn keybind_bar(&self, viewport_width: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn keybind_bar(
+        &self,
+        viewport_width: Pixels,
+        rem: Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let mac = cfg!(target_os = "macos");
-        let wide = viewport_width >= WIDE_KEYBIND_BAR;
+        let wide = viewport_width >= rem * WIDE_KEYBIND_BAR_REMS;
+        let extra_wide = viewport_width >= rem * 64.;
         let attention_count = self.attention.count(&self.chats);
         let needs_me_label = if attention_count > 99 {
             "NEEDS ME (99+)".to_owned()
@@ -864,9 +1113,43 @@ impl Inbox {
             "NEEDS ME".to_owned()
         };
         let key_fg = Self::readable_accent(theme.primary, theme.is_dark());
+        let mode_tab =
+            |id: &'static str,
+             label: String,
+             active: bool,
+             shortcut: &'static str,
+             on_click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                let hint = format!("{label} · {shortcut}");
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .aria_selected(active)
+                    .test_support()
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(theme.radius)
+                    .when(active, |el| {
+                        el.bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |el| {
+                        el.text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
+                    })
+                    .tooltip(move |window, cx| {
+                        component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |s, _, window, cx| on_click(s, window, cx)))
+                    .child(label)
+            };
         let item = |id: &'static str,
                     key: &'static str,
                     label: String,
+                    active: bool,
                     on_click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
@@ -878,6 +1161,7 @@ impl Inbox {
                 .px_1p5()
                 .py_0p5()
                 .rounded(theme.radius)
+                .when(active, |el| el.bg(theme.accent))
                 .hover(|s| s.bg(theme.muted))
                 .flex()
                 .items_center()
@@ -889,68 +1173,217 @@ impl Inbox {
                         .text_color(key_fg)
                         .child(key),
                 )
+                .child(
+                    div()
+                        .text_color(if active {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(label),
+                )
+        };
+        let hint = |key: &'static str, label: &'static str| {
+            div()
+                .id(key)
+                .test_support()
+                .flex_shrink_0()
+                .px_1()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(key_fg)
+                        .child(key),
+                )
                 .child(div().text_color(theme.muted_foreground).child(label))
         };
+        let sep = || div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(theme.border);
+        let panel_kind = self.panel.as_ref().map(Panel::kind);
+        let in_chat = matches!(panel_kind, None | Some(PanelKind::Find));
+        let cursor = self
+            .cursor_message(cx)
+            .filter(|_| self.focus.is_focused(window));
+        let active_target = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.drafts.get(id))
+            .is_some_and(|d| d.target.is_some() && d.sending.is_none());
+        let loading_media = self.media.loading();
+
+        let middle = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1p5();
+        let middle = match panel_kind {
+            Some(PanelKind::Find) => middle
+                .child(hint("⏎", "NEXT"))
+                .child(hint("⇧⏎", "PREV"))
+                .child(item(
+                    "kb-close-find",
+                    "ESC",
+                    "CLOSE".into(),
+                    false,
+                    |s, w, cx| s.close_panel(w, cx),
+                )),
+            Some(PanelKind::Attention) => middle
+                .child(hint("↑↓", "MOVE"))
+                .child(hint("⏎", "OPEN"))
+                .child(hint("D", "DONE"))
+                .child(item(
+                    "kb-close-panel",
+                    "ESC",
+                    "CHAT".into(),
+                    false,
+                    |s, w, cx| s.close_panel(w, cx),
+                )),
+            Some(PanelKind::SearchInbox) => middle
+                .child(hint("↑↓", "MOVE"))
+                .child(hint("⏎", "JUMP"))
+                .child(item(
+                    "kb-close-panel",
+                    "ESC",
+                    "CHAT".into(),
+                    false,
+                    |s, w, cx| s.close_panel(w, cx),
+                )),
+            Some(PanelKind::Commands) => middle
+                .child(hint("↑↓", "MOVE"))
+                .child(hint("⏎", "RUN"))
+                .child(item(
+                    "kb-close-panel",
+                    "ESC",
+                    "CLOSE".into(),
+                    false,
+                    |s, w, cx| s.close_panel(w, cx),
+                )),
+            Some(PanelKind::Settings | PanelKind::Feeds | PanelKind::Sections) => middle.child(
+                item("kb-close-panel", "ESC", "CHAT".into(), false, |s, w, cx| {
+                    s.close_panel(w, cx)
+                }),
+            ),
+            None if let Some((chat, index)) = cursor => {
+                let msg = &chat.messages[index];
+                let actions = msg.can_react() && self.can_choose(&chat.id);
+                let react = msg.can_react() && self.can_react(&chat.id);
+                middle
+                    .child(hint("J/K", "MOVE"))
+                    .when(actions, |bar| bar.child(hint("R", "REPLY")))
+                    .when(react, |bar| bar.child(hint("E", "REACT")))
+                    .when(actions, |bar| bar.child(hint("M", "ACTIONS")))
+                    .when(!msg.body.is_empty(), |bar| bar.child(hint("C", "COPY")))
+                    .when(active_target, |bar| bar.child(hint("ESC", "CANCEL")))
+                    .when(!active_target, |bar| {
+                        bar.child(item(
+                            "kb-clear-cursor",
+                            "ESC",
+                            "CLEAR".into(),
+                            false,
+                            |s, _, cx| {
+                                s.timeline.cursor = None;
+                                cx.notify();
+                            },
+                        ))
+                    })
+            }
+            None => middle
+                .child(item(
+                    "kb-switch",
+                    if mac { "⌘K" } else { "^K" },
+                    "SWITCH".into(),
+                    false,
+                    |_, window, cx| window.dispatch_action(Box::new(crate::FindChat), cx),
+                ))
+                .when(wide, |bar| {
+                    bar.child(item(
+                        "kb-find",
+                        if mac { "⌘F" } else { "^F" },
+                        "FIND".into(),
+                        false,
+                        |s, window, cx| s.show_panel(PanelKind::Find, window, cx),
+                    ))
+                })
+                .child(item(
+                    "kb-details",
+                    if mac { "⌘." } else { "^." },
+                    "INSPECTOR".into(),
+                    self.detail.open,
+                    |s, window, cx| s.toggle_details(window, cx),
+                ))
+                .child(item(
+                    "kb-commands",
+                    if mac { "⇧⌘P" } else { "^⇧P" },
+                    "COMMANDS".into(),
+                    false,
+                    |s, window, cx| s.show_panel(PanelKind::Commands, window, cx),
+                ))
+                .when(active_target && extra_wide, |bar| {
+                    bar.child(hint("ESC", "CANCEL"))
+                }),
+        };
+
         div()
             .id("keybind-bar")
             .test_support()
             .h(px(26.))
             .flex_shrink_0()
-            .px_3()
+            .px_2p5()
             .bg(theme.status_bar)
             .border_t_1()
             .border_color(theme.status_bar_border)
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .font_family(theme.mono_font_family.clone())
             .text_size(px(11.))
-            .child(item(
-                "kb-switch",
-                if mac { "⌘K" } else { "^K" },
-                "SWITCH".into(),
-                |_, window, cx| window.dispatch_action(Box::new(crate::FindChat), cx),
+            .child(mode_tab(
+                "kb-chat",
+                "CHAT".into(),
+                in_chat,
+                "Esc",
+                |s, window, cx| s.close_panel(window, cx),
             ))
-            .child(item(
+            .child(mode_tab(
                 "kb-needs-me",
-                if mac { "⇧⌘I" } else { "^⇧I" },
                 needs_me_label,
+                panel_kind == Some(PanelKind::Attention),
+                if mac { "⇧⌘I" } else { "^⇧I" },
                 |s, window, cx| s.show_panel(PanelKind::Attention, window, cx),
             ))
-            .when(wide, |bar| {
-                bar.child(item(
-                    "kb-find",
-                    if mac { "⌘F" } else { "^F" },
-                    "FIND".into(),
-                    |s, window, cx| s.show_panel(PanelKind::Find, window, cx),
-                ))
-                .child(item(
+            .when(wide || panel_kind == Some(PanelKind::SearchInbox), |bar| {
+                bar.child(mode_tab(
                     "kb-search",
-                    if mac { "⇧⌘F" } else { "^⇧F" },
                     "SEARCH".into(),
+                    panel_kind == Some(PanelKind::SearchInbox),
+                    if mac { "⇧⌘F" } else { "^⇧F" },
                     |s, window, cx| s.show_panel(PanelKind::SearchInbox, window, cx),
                 ))
             })
-            .child(item(
-                "kb-details",
-                if mac { "⌘." } else { "^." },
-                "INSPECTOR".into(),
-                |s, window, cx| s.toggle_details(window, cx),
-            ))
-            .child(item(
-                "kb-commands",
-                if mac { "⇧⌘P" } else { "^⇧P" },
-                "COMMANDS".into(),
-                |s, window, cx| s.show_panel(PanelKind::Commands, window, cx),
-            ))
-            .child(item(
+            .child(mode_tab(
                 "kb-settings",
+                "PREFS".into(),
+                panel_kind == Some(PanelKind::Settings),
                 if mac { "⌘," } else { "^," },
-                "SETTINGS".into(),
                 |s, window, cx| s.show_panel(PanelKind::Settings, window, cx),
             ))
-            .child(div().flex_1().min_w_0())
+            .child(sep())
+            .child(middle)
+            .when(self.copied_notice.is_some(), |bar| {
+                bar.child(status_chip("COPIED", Some(theme.green), cx))
+            })
+            .when(loading_media > 0, |bar| {
+                bar.child(status_chip(
+                    format!("MEDIA {loading_media}/{}", media::MAX_MEDIA_LOADS),
+                    Some(theme.info),
+                    cx,
+                ))
+            })
             .child(self.link_telemetry(cx))
     }
 
@@ -990,8 +1423,12 @@ impl Render for Inbox {
         }
         let (chats, active) = self.visible(cx);
         let active = chats.get(active).copied();
-        let (split, sidebar_width) = self.split_inbox(chats, active, window, cx);
-        let view_panel = component::resizable::resizable_panel();
+        let (split, sidebar_width) = if self.sidebar_collapsed {
+            (None, px(0.))
+        } else {
+            let (split, width) = self.split_inbox(chats, active, window, cx);
+            (Some(split), width)
+        };
         self.reveal_active = false;
         let theme = cx.theme();
         let view = div()
@@ -1042,7 +1479,32 @@ impl Render for Inbox {
                     cx.stop_propagation();
                     return;
                 }
+                if s.panel.is_none()
+                    && s.picker.is_none()
+                    && s.context_menu.is_none()
+                    && s.focus.is_focused(window)
+                {
+                    if matches!(key, "j" | "k" | "up" | "down")
+                        && s.step_cursor(matches!(key, "k" | "up"), cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if matches!(key, "r" | "e" | "c" | "m" | "enter")
+                        && s.cursor_action(key, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if key == "escape" && s.picker.is_none() {
+                    let has_completion = s
+                        .selected
+                        .as_ref()
+                        .and_then(|id| s.drafts.get(id))
+                        .is_some_and(composer::Draft::has_completion);
+                    let active_search = s.search.read(cx).focus_handle(cx).is_focused(window)
+                        && !s.search.read(cx).value().is_empty();
                     if s.detail
                         .repo_input
                         .read(cx)
@@ -1056,16 +1518,22 @@ impl Render for Inbox {
                         cx.stop_propagation();
                     } else if s.cancel_target(window, cx) {
                         cx.stop_propagation();
-                    } else if s.detail.open
-                        && !s
-                            .selected
+                    } else if !has_completion
+                        && !active_search
+                        && s.timeline.cursor.take().is_some()
+                    {
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if s.detail.open && !has_completion && !active_search {
+                        s.close_details(window, cx);
+                        cx.stop_propagation();
+                    } else if !has_completion
+                        && s.selected
                             .as_ref()
                             .and_then(|id| s.drafts.get(id))
-                            .is_some_and(composer::Draft::has_completion)
-                        && !(s.search.read(cx).focus_handle(cx).is_focused(window)
-                            && !s.search.read(cx).value().is_empty())
+                            .is_some_and(|d| d.input.read(cx).focus_handle(cx).is_focused(window))
                     {
-                        s.close_details(window, cx);
+                        s.focus.focus(window, cx);
                         cx.stop_propagation();
                     }
                 }
@@ -1082,6 +1550,9 @@ impl Render for Inbox {
             }))
             .on_action(cx.listener(|inbox, _: &crate::SearchInbox, window, cx| {
                 inbox.show_panel(PanelKind::SearchInbox, window, cx)
+            }))
+            .on_action(cx.listener(|inbox, _: &crate::ToggleSidebar, window, cx| {
+                inbox.toggle_sidebar(window, cx)
             }))
             .on_action(cx.listener(|inbox, _: &crate::ToggleDetails, window, cx| {
                 inbox.toggle_details(window, cx)
@@ -1107,60 +1578,73 @@ impl Render for Inbox {
                 if !matches!(inbox.panel, Some(Panel::Sections { .. } | Panel::Feeds)) {
                     inbox.close_panel(window, cx);
                 }
-                inbox.search.read(cx).focus_handle(cx).focus(window, cx);
+                inbox.focus_sidebar_search(window, cx);
             }))
             .on_action(cx.listener(|inbox, _: &NextChat, window, cx| inbox.step(false, window, cx)))
             .on_action(
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
             );
         let viewport_width = window.viewport_size().width;
+        let rem = window.rem_size();
         // Keep at least 22 rem for messages and the composer when docking Inspector.
-        let detail_overlay =
-            viewport_width - sidebar_width - detail::WIDTH < window.rem_size() * 22.;
-        let show_header_find = !self.settings.keybind_bar || viewport_width < WIDE_KEYBIND_BAR;
-        let content = match self.panel {
-            Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
-            Some(Panel::SearchInbox { .. }) => view_panel.child(self.search_inbox_panel(cx)),
-            Some(Panel::Feeds) => view_panel.child(self.feed_editor(cx)),
-            Some(Panel::Sections { .. }) => view_panel.child(self.section_editor(cx)),
-            Some(Panel::Settings) => view_panel.child(self.preferences(cx)),
+        let detail_overlay = viewport_width - sidebar_width - detail::WIDTH < rem * 22.;
+        let show_header_find =
+            !self.settings.keybind_bar || viewport_width < rem * WIDE_KEYBIND_BAR_REMS;
+        let content: AnyElement = match self.panel {
+            Some(Panel::Attention) => self.attention_panel(window, cx).into_any_element(),
+            Some(Panel::SearchInbox { .. }) => {
+                self.search_inbox_panel(window, cx).into_any_element()
+            }
+            Some(Panel::Feeds) => self.feed_editor(window, cx).into_any_element(),
+            Some(Panel::Sections { .. }) => self.section_editor(window, cx).into_any_element(),
+            Some(Panel::Settings) => self.preferences(window, cx).into_any_element(),
             _ => match active {
-                Some(i) => view_panel.child(self.thread(
-                    &self.chats[i],
-                    detail_overlay,
-                    show_header_find,
-                    window,
-                    cx,
-                )),
-                None => view_panel.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .when(cfg!(target_os = "macos"), |el| {
-                            el.child(self.titlebar_drag(
-                                div().id("empty-titlebar").h(px(36.)).flex_shrink_0(),
+                Some(i) => self
+                    .thread(&self.chats[i], detail_overlay, show_header_find, window, cx)
+                    .into_any_element(),
+                None => div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        top_rail(cx)
+                            .children(self.sidebar_reopen_button(window, cx))
+                            .child(self.titlebar_drag(
+                                div().id("empty-titlebar").h_full().flex_1().min_w_0(),
                                 cx,
-                            ))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(theme.muted_foreground)
-                                .child(if self.chats.is_empty() {
-                                    self.notice(None).unwrap_or("No chats")
-                                } else {
-                                    "No matching chats"
-                                }),
-                        ),
-                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.muted_foreground)
+                            .child(if self.chats.is_empty() {
+                                self.notice(None).unwrap_or("No chats")
+                            } else {
+                                "No matching chats"
+                            }),
+                    )
+                    .into_any_element(),
             },
         };
+        let body: AnyElement = if let Some(split) = split {
+            split
+                .child(component::resizable::resizable_panel().child(content))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .child(content)
+                .into_any_element()
+        };
         let view = view
-            .child(split.child(content))
+            .child(body)
             .when(self.panel_is(PanelKind::Commands), |root| {
                 root.child(self.command_palette(cx))
             });
@@ -1176,7 +1660,7 @@ impl Render for Inbox {
             })
             .child(view.min_h_0().flex_1())
             .when(self.settings.keybind_bar, |root| {
-                root.child(self.keybind_bar(viewport_width, cx))
+                root.child(self.keybind_bar(viewport_width, rem, window, cx))
             })
             .children(self.picker_view(cx))
             .when_some(self.context_menu.as_ref(), |root, menu| {
@@ -1208,9 +1692,11 @@ impl Render for Inbox {
 
 #[cfg(test)]
 mod tests {
-    use super::{Inbox, Status};
+    use super::{Backend, Inbox, Status};
     use crate::{chat::Message, init, preview};
-    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+    use gpui_kit::{
+        AppContext, Focusable, TestAppContext, base::Root, point, px, size, test::TestWindowExt,
+    };
 
     #[gpui_kit::test]
     fn offline_preview_has_no_composer(cx: &mut TestAppContext) {
@@ -1393,11 +1879,29 @@ mod tests {
                 Some("PREVIEW: Offline preview · Sample chats")
             );
             assert!(window.try_find("keybind-bar").is_some());
+            // Sidebar omits controls that live in the bottom mode/keybind rail.
+            assert!(window.try_find("commands").is_none());
+            assert!(window.try_find("settings").is_none());
+            assert!(window.try_find("needs-me").is_none());
+            assert!(window.try_find("kb-chat").is_some());
+            // Context-sensitive hints adapt when entering Find or Needs me.
+            window.click("kb-find", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("kb-close-find").is_some());
+            window.click("kb-close-find", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("kb-close-find").is_none());
+            window.click("kb-needs-me", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("kb-close-panel").is_some());
+            window.click("kb-chat", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("thread").is_some());
             // Clicking INSPECTOR in the keybind bar toggles the detail pane.
             window.click("kb-details", cx);
             window.render_frame(cx);
             assert!(window.try_find("detail-pane").is_some());
-            // Clicking SETTINGS opens Preferences and Code blocks remains visible above fold.
+            // Clicking PREFS opens Preferences and Code blocks remains visible above fold.
             window.click("kb-settings", cx);
             window.render_frame(cx);
             assert!(window.find("Code blocks").visible());
@@ -1437,10 +1941,13 @@ mod tests {
             assert_eq!(theme.radius, px(2.));
             assert_eq!(theme.radius_lg, px(3.));
             assert!(!theme.shadow);
-            // Toggling Shortcut bar hides the footer cleanly and moves telemetry to thread header.
+            // Toggling Shortcut bar hides the footer cleanly, restores sidebar controls, and moves telemetry to thread header.
             window.click("Shortcut bar", cx);
             window.render_frame(cx);
             assert!(window.try_find("keybind-bar").is_none());
+            assert!(window.try_find("commands").is_some());
+            assert!(window.try_find("settings").is_some());
+            assert!(window.try_find("needs-me").is_some());
             window.click("close-panel", cx);
             window.render_frame(cx);
             assert_eq!(
@@ -1594,6 +2101,280 @@ mod tests {
             assert!(entity.read(cx).settings.bots.contains("maya"));
             assert!(window.try_find("detail-bot-maya").is_some());
             assert!(window.try_find("popup-menu").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn instrument_chrome_fits_narrow_and_scaled_viewports(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(880.), px(520.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].name = "super-long-organization-name #extremely-long-channel-title".into();
+                chats[0].topic = "A very long channel topic that must truncate cleanly".into();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.selected = Some("api".into());
+                inbox.settings.repository = "organization/very-long-repository-name".into();
+                inbox.detail.open = true;
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        // Check 100% scale at 880px and 120% scale at 880px and 720px.
+        for (width, scale) in [(880., 16.), (880., 19.2), (720., 19.2)] {
+            cx.simulate_window_resize(window.into(), size(px(width), px(440.)));
+            cx.update_window(window.into(), |_, w, cx| {
+                gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(scale));
+                w.render_frame(cx);
+                let telemetry = w.find("link-telemetry").bounds();
+                assert!(
+                    telemetry.right() <= px(width),
+                    "telemetry clipped at {width}px (rem={scale}): {telemetry:?}"
+                );
+                let bar = w.find("keybind-bar").bounds();
+                assert!(telemetry.right() <= bar.right());
+                let details_btn = w.find("toggle-details").bounds();
+                assert!(details_btn.right() <= px(width));
+                let thread = w.find("thread").bounds();
+                assert_eq!(thread.size.height, super::TOP_RAIL_HEIGHT - px(1.));
+            })
+            .unwrap();
+        }
+        // Docked Inspector shares the same top rail baseline at wide width.
+        cx.simulate_window_resize(window.into(), size(px(1100.), px(620.)));
+        cx.update_window(window.into(), |_, w, cx| {
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(16.));
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("detail-pane").bounds().top(),
+                w.find("sidebar").bounds().top()
+            );
+            assert_eq!(
+                w.find("thread").bounds().bottom(),
+                w.find("sidebar-brand").bounds().bottom()
+            );
+            let _ = &entity;
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn collapsible_sidebar_docks_inspector_and_reopens_on_switch(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(820.), px(560.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[1].read = 0;
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.detail.open = true;
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        let toggle = if cfg!(target_os = "macos") {
+            "cmd-b"
+        } else {
+            "ctrl-b"
+        };
+        let switch = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("sidebar").is_some());
+            // At 820px with sidebar open, Inspector overlays the composer.
+            assert!(w.find("composer").bounds().right() > w.find("detail-pane").bounds().left());
+            // Collapsing sidebar frees room so Inspector docks beside the composer.
+            w.press(toggle, cx);
+            w.render_frame(cx);
+            assert!(entity.read(cx).sidebar_collapsed);
+            assert!(w.try_find("sidebar").is_none());
+            assert!(w.find("toggle-sidebar").visible());
+            assert!(w.find("composer").bounds().right() <= w.find("detail-pane").bounds().left());
+            // Cmd+K automatically re-expands the sidebar and focuses filter search.
+            w.press(switch, cx);
+            w.render_frame(cx);
+            assert!(!entity.read(cx).sidebar_collapsed);
+            assert!(w.try_find("sidebar").is_some());
+            assert!(
+                entity
+                    .read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+            // Collapsing while search is focused moves focus to inbox so shortcuts stay live.
+            w.press(toggle, cx);
+            w.render_frame(cx);
+            assert!(entity.read(cx).sidebar_collapsed);
+            assert!(entity.read(cx).focus.is_focused(w));
+            w.press(toggle, cx);
+            w.render_frame(cx);
+            assert!(!entity.read(cx).sidebar_collapsed);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_cursor_actions_and_canvas_minimap_jump(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].messages[0].body = "@you check the deploy logs".into();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(Backend("unused".into()));
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.selected = Some("api".into());
+                inbox.username = Some("you".into());
+                inbox.history.reset(inbox.chats[0].messages.len());
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            // @you mention produces the canvas minimap rail.
+            let minimap = w.find("timeline-minimap").bounds();
+            assert!(minimap.size.width >= px(8.) && minimap.size.height > px(100.));
+            // Clicking near the top of the minimap jumps to the first message.
+            w.click_at("timeline-minimap", point(px(5.), px(6.)), cx);
+            w.render_frame(cx);
+            assert_eq!(entity.read(cx).find_hit, Some(1));
+
+            // Focus composer, then Escape drops back to timeline focus so k/j step messages.
+            let input = entity.read(cx).drafts["api"].input.clone();
+            input.read(cx).focus_handle(cx).focus(w, cx);
+            w.press("escape", cx);
+            assert!(entity.read(cx).focus.is_focused(w));
+            w.press("k", cx);
+            w.render_frame(cx);
+            let last_id = entity.read(cx).chats[0].messages.last().unwrap().id;
+            assert_eq!(entity.read(cx).timeline.cursor, Some(last_id));
+            assert!(w.find("cursor-rail").visible());
+            assert!(w.try_find("kb-clear-cursor").is_some());
+
+            w.click_at("timeline-minimap", point(px(5.), px(6.)), cx);
+            assert_eq!(entity.read(cx).timeline.cursor, Some(1));
+            w.press("j", cx);
+            assert_eq!(entity.read(cx).timeline.cursor, Some(2));
+            w.press("escape", cx);
+            w.press("k", cx);
+
+            // Step up one message and press 'c' to copy its body.
+            w.press("k", cx);
+            w.render_frame(cx);
+            let prev_msg =
+                &entity.read(cx).chats[0].messages[entity.read(cx).chats[0].messages.len() - 2];
+            let expected_body = prev_msg.body.clone();
+            assert_eq!(entity.read(cx).timeline.cursor, Some(prev_msg.id));
+            w.press("c", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(expected_body.as_str())
+            );
+            assert!(entity.read(cx).copied_notice.is_some());
+
+            // Focusing composer hides cursor-only hints in keybind_bar.
+            input.read(cx).focus_handle(cx).focus(w, cx);
+            w.render_frame(cx);
+            assert!(w.try_find("kb-clear-cursor").is_none());
+            // Returning focus to timeline restores cursor hints and keeps telemetry unclipped at 720px @ 120%.
+            entity.read(cx).focus.clone().focus(w, cx);
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(19.2));
+            w.render_frame(cx);
+            let telemetry = w.find("link-telemetry").bounds();
+            assert!(telemetry.right() <= w.find("keybind-bar").bounds().right());
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(16.));
+            w.render_frame(cx);
+
+            for key in ["R", "E", "M", "C"] {
+                assert!(w.try_find(key).is_some());
+            }
+            entity.update(cx, |s, cx| {
+                s.inbox_offline = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            for key in ["R", "E", "M"] {
+                assert!(w.try_find(key).is_none());
+            }
+            assert!(w.try_find("C").is_some());
+
+            // An active edit is protected when pressing 'r' on a cursored message.
+            entity.update(cx, |s, cx| {
+                s.inbox_offline = false;
+                s.choose("api", last_id, cx);
+                s.set_mode("api", Some(super::actions::Mode::Edit), w, cx);
+                s.focus.focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("R").is_none());
+            assert!(w.try_find("M").is_none());
+            assert!(w.try_find("E").is_some());
+            assert!(w.try_find("kb-clear-cursor").is_none());
+            w.press("r", cx);
+            assert_eq!(
+                entity.read(cx).drafts["api"].target.as_ref().unwrap().mode,
+                super::actions::Mode::Edit
+            );
+            w.press("escape", cx);
+            assert!(entity.read(cx).drafts["api"].target.is_none());
+
+            // Press 'r' when no edit is active to start replying to the cursored message.
+            w.press("r", cx);
+            w.render_frame(cx);
+            assert!(entity.read(cx).timeline.cursor.is_none());
+            assert_eq!(
+                entity.read(cx).drafts["api"].target.as_ref().unwrap().mode,
+                super::actions::Mode::Reply
+            );
+            w.press("escape", cx);
+            assert!(entity.read(cx).drafts["api"].target.is_none());
+
+            // Escape clears cursor before closing Inspector.
+            entity.update(cx, |s, cx| {
+                s.detail.open = true;
+                s.focus.focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.press("k", cx);
+            w.render_frame(cx);
+            assert!(entity.read(cx).timeline.cursor.is_some());
+            w.press("escape", cx);
+            assert!(entity.read(cx).timeline.cursor.is_none());
+            assert!(entity.read(cx).detail.open);
+
+            entity.update(cx, |s, _| {
+                let message = s.chats[0].messages.last_mut().unwrap();
+                message.meta.text = false;
+                message.body.clear();
+            });
+            w.press("k", cx);
+            w.render_frame(cx);
+            for key in ["R", "E", "M", "C"] {
+                assert!(w.try_find(key).is_none());
+            }
         })
         .unwrap();
     }

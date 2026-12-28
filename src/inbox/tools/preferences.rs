@@ -201,7 +201,11 @@ impl Inbox {
         self.save_settings(cx);
     }
 
-    pub(in crate::inbox) fn preferences(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(in crate::inbox) fn preferences(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let heading = |label: &'static str| crate::inbox::panel_label(label, cx).mt_3().mb_1();
         let option = |label: &'static str,
@@ -621,29 +625,7 @@ impl Inbox {
             .flex()
             .flex_col()
             .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        self.titlebar_drag(
-                            div()
-                                .id("preferences-header")
-                                .flex_1()
-                                .min_w_0()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD),
-                            cx,
-                        )
-                        .child("Preferences"),
-                    )
-                    .child(self.close_button(cx)),
-            )
+            .child(self.panel_rail("preferences-header", "Preferences", window, cx))
             .when_some(self.settings_error, |v, e| {
                 v.child(div().px_5().text_color(theme.danger).child(e))
             })
@@ -679,7 +661,7 @@ mod tests {
         let entity = entity.unwrap();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("settings", cx);
+            window.click("kb-settings", cx);
             window.render_frame(cx);
             // System mode shows both Light and Dark theme pickers.
             assert!(window.try_find("light-theme-select").is_some());
