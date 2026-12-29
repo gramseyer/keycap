@@ -308,6 +308,14 @@ pub fn shortcodes(text: &str) -> Vec<Range<usize>> {
         let start = pos + rel;
         let name = start + 1;
         pos = name;
+        // URL paths are literal even when clickable links are disabled or
+        // formatting surrounds the address. Skip ports and path colons too.
+        if text[name..].starts_with("//") {
+            pos += text[name..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
+                .unwrap_or(text.len() - name);
+            continue;
+        }
         if let Some(len) = text[name..].find(|c: char| c == ':' || c.is_ascii_whitespace())
             && len > 0
             && text.as_bytes()[name + len] == b':'
@@ -471,6 +479,14 @@ mod tests {
         // A token consumes both colons, and never spans whitespace.
         assert_eq!(names(":a:b:c:"), [":a:", ":c:"]);
         assert_eq!(names("::a: at 10:30 :no pe: :"), [":a:"]);
+    }
+
+    #[test]
+    fn emoji_scan_leaves_urls_literal_without_link_detection() {
+        let text = ":party: https://example.org:8443/:party:/details \
+                    *https://example.org:8443/:party:/details* :wave:";
+        let names: Vec<_> = shortcodes(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(names, [":party:", ":wave:"]);
     }
 
     #[test]

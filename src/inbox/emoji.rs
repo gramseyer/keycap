@@ -5,6 +5,7 @@ use crate::{
     chat::Message,
 };
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,6 +19,7 @@ const RETRY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub(super) struct Emojis {
+    visible: HashSet<EmojiImage>,
     pending: HashMap<EmojiImage, Task<()>>,
     cache: HashMap<EmojiImage, Loaded>,
 }
@@ -28,6 +30,26 @@ struct Loaded {
 }
 
 impl Emojis {
+    pub(super) fn begin_frame(&mut self) {
+        self.visible.clear();
+    }
+
+    // Protect cached images first. Loading an image can change line wrapping
+    // and reveal another row earlier in paint order.
+    fn protect(&mut self, key: &EmojiImage) {
+        if self.cache.contains_key(key) || self.pending.contains_key(key) {
+            self.visible.insert(key.clone());
+        }
+    }
+
+    fn admit(&mut self, key: &EmojiImage) -> bool {
+        if !self.wants(key) || (self.visible.len() >= CAPACITY && !self.visible.contains(key)) {
+            return false;
+        }
+        self.visible.insert(key.clone());
+        true
+    }
+
     pub(super) fn picture(&self, key: &EmojiImage) -> Option<&Arc<RenderImage>> {
         self.cache.get(key)?.picture.as_ref()
     }
@@ -46,14 +68,17 @@ impl Emojis {
         picture: Option<Arc<RenderImage>>,
         cx: &mut App,
     ) {
-        if self.cache.len() >= CAPACITY
-            && !self.cache.contains_key(&key)
-            && let Some(oldest) = self
+        if self.cache.len() >= CAPACITY && !self.cache.contains_key(&key) {
+            let Some(oldest) = self
                 .cache
                 .iter()
+                .filter(|(k, _)| !self.visible.contains(*k))
                 .min_by_key(|(_, e)| e.at)
                 .map(|(key, _)| key.clone())
-        {
+            else {
+                // A download from a previous viewport finished after we scrolled.
+                return;
+            };
             self.discard(&oldest, cx);
         }
         self.discard(&key, cx);
@@ -74,11 +99,27 @@ pub(super) enum Glyph<'a> {
     Text(&'a str),
 }
 
+// Keybase stores the original alias target, including bare names such as
+// "wave" and optional skin tones such as ":+1::skin-tone-3:".
+fn stock_glyph(target: &str) -> Option<&'static str> {
+    let target = target.trim_matches(':');
+    let (name, tone) = target.split_once("::skin-tone-").unwrap_or((target, "0"));
+    let code = format!(":{name}:");
+    let glyph = reactions::exact(&code)
+        .or_else(|| reactions::exact(&code.replace('-', "_")))?
+        .glyph;
+    match tone.parse::<usize>().ok()? {
+        0 | 1 => Some(glyph),
+        n @ 2..=6 => Some(emojis::get(glyph)?.skin_tones()?.nth(n - 1)?.as_str()),
+        _ => None,
+    }
+}
+
 impl Inbox {
     /// Return None for names Keybase didn't resolve and images not yet loaded.
     pub(super) fn custom_emoji<'a>(&'a self, meta: &'a Meta, alias: &str) -> Option<Glyph<'a>> {
         match meta.emoji(alias)? {
-            EmojiSource::Stock(code) => Some(Glyph::Text(reactions::glyph(code))),
+            EmojiSource::Stock(code) => stock_glyph(code).map(Glyph::Text),
             EmojiSource::Image(key) if self.settings.images => {
                 Some(Glyph::Picture(key, self.emojis.picture(key)?))
             }
@@ -91,20 +132,32 @@ impl Inbox {
         if !self.settings.images || self.backend.is_none() {
             return None;
         }
-        let wanted: Vec<_> = msg
+        let mut images: Vec<_> = msg
             .meta
             .emojis
             .iter()
             .take(PER_MESSAGE)
             .filter_map(|e| match &e.source {
-                EmojiSource::Image(key) if self.emojis.wants(key) => Some(key.clone()),
+                EmojiSource::Image(key) => Some(key.clone()),
                 _ => None,
             })
             .collect();
-        (!wanted.is_empty()).then(|| {
+        (!images.is_empty()).then(|| {
             on_visible(cx, move |s, cx| {
-                for key in wanted {
-                    s.request_emoji(key, cx);
+                images.retain(|key| {
+                    s.emojis.protect(key);
+                    s.emojis.wants(key)
+                });
+                if !images.is_empty() {
+                    // Let every visible row reserve its existing slots first.
+                    let this = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |s, cx| {
+                            for key in images {
+                                s.request_emoji(key, cx);
+                            }
+                        });
+                    });
                 }
             })
             .absolute()
@@ -119,7 +172,7 @@ impl Inbox {
         // Each finished load repaints, and the visible rows ask again.
         if !self.settings.images
             || self.emojis.pending.len() >= MAX_LOADING
-            || !self.emojis.wants(&key)
+            || !self.emojis.admit(&key)
         {
             return;
         }
@@ -146,6 +199,16 @@ mod tests {
     use super::{Arc, CAPACITY, EmojiImage, EmojiSource, Emojis, Inbox, RenderImage};
     use crate::actions::CustomEmoji;
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[test]
+    fn stock_alias_targets_accept_keybase_spellings() {
+        use super::stock_glyph;
+        assert_eq!(stock_glyph("wave"), Some("👋"));
+        assert_eq!(stock_glyph(":waving-hand:"), Some("👋"));
+        assert_eq!(stock_glyph(":+1::skin-tone-0:"), Some("👍"));
+        assert_eq!(stock_glyph(":+1::skin-tone-3:"), Some("👍🏼"));
+        assert_eq!(stock_glyph("unknown-alias-target"), None);
+    }
 
     fn key(message: u32) -> EmojiImage {
         EmojiImage {
@@ -222,6 +285,36 @@ mod tests {
             assert!(w.try_find("custom-emoji").is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn crowded_viewport_settles_and_scroll_releases_slots(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut emojis = Emojis::default();
+            let end = CAPACITY as u32;
+            for id in 0..end {
+                emojis.remember(key(id), Some(picture()), cx);
+            }
+            let paint = |emojis: &mut Emojis, start| {
+                emojis.begin_frame();
+                for id in start..end + 64 {
+                    emojis.protect(&key(id));
+                }
+                (start..end + 64)
+                    .filter(|&id| emojis.admit(&key(id)))
+                    .collect::<Vec<_>>()
+            };
+            assert!(paint(&mut emojis, 0).is_empty());
+            // A late completion cannot displace a visible image.
+            emojis.remember(key(end + 64), Some(picture()), cx);
+            assert!(paint(&mut emojis, 0).is_empty());
+            assert_eq!(paint(&mut emojis, 1), [end]);
+            emojis.remember(key(end), Some(picture()), cx);
+            assert!(emojis.picture(&key(0)).is_none());
+            assert!(paint(&mut emojis, 1).is_empty());
+            // Reflow reveals the first row again. Keep the loaded images.
+            assert!(paint(&mut emojis, 0).is_empty());
+        });
     }
 
     #[gpui_kit::test]

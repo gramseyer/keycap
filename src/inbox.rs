@@ -1430,6 +1430,7 @@ impl Inbox {
 impl Render for Inbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let building = (!self.samples.is_empty()).then(Instant::now);
+        self.emojis.begin_frame();
         if self.confirm_quit && self.lightbox.take().is_some() {
             self.focus.focus(window, cx);
         }
