@@ -3,6 +3,7 @@ mod attention;
 mod avatars;
 mod content;
 mod detail;
+mod emoji;
 mod gallery;
 mod history;
 mod media;
@@ -151,6 +152,7 @@ pub struct Inbox {
     video: Option<media::Video>,
     lightbox: Option<Entity<media::Viewer>>,
     avatars: avatars::Avatars,
+    emojis: emoji::Emojis,
     settings: Settings,
     font_picker: Option<Entity<tools::SelectPicker>>,
     light_theme_picker: Option<Entity<tools::SelectPicker>>,
@@ -258,6 +260,7 @@ impl Inbox {
             video: None,
             lightbox: None,
             avatars: Default::default(),
+            emojis: Default::default(),
             settings,
             font_picker: None,
             light_theme_picker: None,

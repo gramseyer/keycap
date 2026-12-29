@@ -1,10 +1,52 @@
 use super::*;
-use crate::actions::{Action, Meta, excerpt};
+use crate::actions::{Action, CustomEmoji, EmojiImage, EmojiSource, Meta, excerpt};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 pub(super) struct Reactions {
     reactions: Option<BTreeMap<String, BTreeMap<String, IgnoredAny>>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Harvested {
+    alias: String,
+    source: RemoteSource,
+}
+
+#[derive(Deserialize)]
+struct RemoteSource {
+    message: Option<SourceMessage>,
+    stockalias: Option<StockAlias>,
+}
+
+#[derive(Deserialize)]
+struct SourceMessage {
+    #[serde(rename = "convID")]
+    chat: serde_bytes::ByteBuf,
+    #[serde(rename = "msgID")]
+    id: u32,
+}
+
+#[derive(Deserialize)]
+struct StockAlias {
+    text: String,
+}
+
+impl Harvested {
+    fn emoji(&self) -> Option<CustomEmoji> {
+        let source = match (&self.source.message, &self.source.stockalias) {
+            (Some(m), _) => EmojiSource::Image(EmojiImage {
+                chat: hex::encode(&m.chat),
+                message: m.id,
+            }),
+            (None, Some(stock)) => EmojiSource::Stock(stock.text.clone()),
+            (None, None) => return None,
+        };
+        Some(CustomEmoji {
+            alias: self.alias.clone(),
+            source,
+        })
+    }
 }
 
 // A single level is enough for a quote. Don't recursively expand reply chains.
@@ -97,6 +139,7 @@ pub(super) fn meta(valid: &Valid) -> Meta {
         reply_to,
         quote,
         reactions,
+        emojis: valid.emojis.iter().filter_map(Harvested::emoji).collect(),
     }
 }
 
@@ -126,6 +169,40 @@ pub(super) async fn post(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_keeps_custom_emoji_sources_but_not_for_hidden_messages() {
+        let image = |alias: &str, id: u32| {
+            json!({"alias":alias,"isBig":false,"isCrossTeam":false,"source":{
+                "typ":0,"message":{"convID":[0xab, 0x01],"msgID":id,"isAlias":false}}})
+        };
+        let mut value = json!({
+            "senderUsername":"sam","clientHeader":{},"serverHeader":{"ctime":1,"messageID":5},
+            "messageBody":{"messageType":1,"text":{"body":[97]}},
+            "emojis":[image("party", 7), image("party", 8),
+                {"alias":"yes","source":{"typ":1,"stockalias":{"text":":+1:","username":"sam","time":1}}},
+                {"alias":"future","source":{"typ":9}}]
+        });
+        let decode = |value: &serde_json::Value| {
+            let valid: Valid = rmp_serde::from_slice(&rmp_serde::to_vec(value).unwrap()).unwrap();
+            meta(&valid)
+        };
+        let m = decode(&value);
+        assert_eq!(
+            m.emoji("party"),
+            Some(&EmojiSource::Image(EmojiImage {
+                chat: "ab01".into(),
+                message: 7
+            }))
+        );
+        assert_eq!(m.emoji("yes"), Some(&EmojiSource::Stock(":+1:".into())));
+        assert_eq!(m.emoji("future"), None);
+        value["clientHeader"] = json!({"em":{}});
+        assert!(decode(&value).emojis.is_empty());
+        value["clientHeader"] = json!({});
+        value["emojis"] = json!(null);
+        assert!(decode(&value).emojis.is_empty());
+    }
 
     #[test]
     fn metadata_uses_resolved_quote_and_reaction_users() {
