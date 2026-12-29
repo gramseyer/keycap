@@ -169,6 +169,22 @@ fn suggested_save_name(raw_name: Option<&str>, bytes: &[u8]) -> String {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Viewport {
+    zoom: Option<u8>,
+    // An existing gallery window may be on a different display.
+    offset: Point<ScaledPixels>,
+}
+
+impl Viewport {
+    fn apply(self, viewer: &mut Viewer) {
+        viewer.zoom = self.zoom;
+        viewer
+            .scroll
+            .set_offset(self.offset.map(|v| px(v.as_f32() / viewer.scroll_scale)));
+    }
+}
+
 pub(in crate::inbox) struct Viewer {
     host: Option<(WeakEntity<Inbox>, Option<FocusHandle>)>,
     first_mouse_down: bool,
@@ -179,6 +195,7 @@ pub(in crate::inbox) struct Viewer {
     _observers: Vec<Subscription>,
     zoom: Option<u8>,
     scroll: ScrollHandle,
+    scroll_scale: f32,
     drag: Option<Point<Pixels>>,
     notice: Option<String>,
     _notice_timer: Option<Task<()>>,
@@ -206,6 +223,7 @@ impl Viewer {
             _observers: Vec::new(),
             zoom: None,
             scroll: ScrollHandle::new(),
+            scroll_scale: window.scale_factor(),
             drag: None,
             notice: None,
             _notice_timer: None,
@@ -228,7 +246,11 @@ impl Viewer {
     }
 
     pub(super) fn detach(&self, window: &mut Window, cx: &mut Context<Self>) {
-        open(self.slides.clone(), self.index, window, cx);
+        let viewport = Viewport {
+            zoom: self.zoom,
+            offset: self.scroll.offset().scale(self.scroll_scale),
+        };
+        open(self.slides.clone(), self.index, viewport, window, cx);
         self.close(window, cx);
     }
 
@@ -426,7 +448,7 @@ impl Viewer {
     }
 }
 
-pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut App) {
+fn open(slides: Vec<Slide>, index: usize, viewport: Viewport, window: &Window, cx: &mut App) {
     if slides.get(index).is_none() {
         return;
     }
@@ -443,7 +465,8 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
                             window.activate_window();
                             if let Some(viewer) = weak_viewer.upgrade() {
                                 viewer.update(cx, |v, cx| {
-                                    v.sync_slides(slides_update, index, window, cx)
+                                    v.sync_slides(slides_update, index, window, cx);
+                                    viewport.apply(v);
                                 });
                             }
                         })
@@ -490,7 +513,9 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
                 windows.retain(|_, slot| !matches!(slot, Some((h, _)) if *h == handle));
             })
             .detach();
-            Viewer::new(slides, index, None, window, cx)
+            let mut viewer = Viewer::new(slides, index, None, window, cx);
+            viewport.apply(&mut viewer);
+            viewer
         });
         if !track.is_empty() {
             let weak = view.downgrade();
@@ -629,7 +654,15 @@ impl Render for Viewer {
             .inset_0()
             .bg(cx.theme().muted);
         let viewport = if let Some(zoom) = self.zoom {
-            let dimensions = zoomed_size(pixels, zoom, window.scale_factor());
+            // Wayland can supply the display scale after the first frame.
+            let scale = window.scale_factor();
+            if scale != self.scroll_scale {
+                self.scroll
+                    .set_offset(self.scroll.offset() * (self.scroll_scale / scale));
+                self.scroll_scale = scale;
+                self.drag = None;
+            }
+            let dimensions = zoomed_size(pixels, zoom, scale);
             viewport
                 .overflow_scroll()
                 .track_scroll(&self.scroll)
@@ -857,8 +890,8 @@ mod tests {
             ]
         };
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(slides(), 0, window, cx);
-            super::open(slides(), 0, window, cx);
+            super::open(slides(), 0, Default::default(), window, cx);
+            super::open(slides(), 0, Default::default(), window, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -866,7 +899,7 @@ mod tests {
 
         // Opening slide 1 of the same gallery reuses the existing window and jumps to slide 1.
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(slides(), 1, window, cx);
+            super::open(slides(), 1, Default::default(), window, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -876,12 +909,18 @@ mod tests {
         let s2 = ("".into(), "aa".into(), 11, false);
         let mut grown = slides();
         grown.push(Slide {
-            preview: thumbnail(),
+            preview: Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(1800, 1000),
+            )])),
             source: Some(s2.clone()),
             filename: Some("third.png".into()),
         });
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(grown, 2, window, cx);
+            let viewport = super::Viewport {
+                zoom: Some(2),
+                offset: gpui_kit::point(px(-90.), px(-60.)).scale(2.),
+            };
+            super::open(grown, 2, viewport, window, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -893,8 +932,21 @@ mod tests {
             .find(|w| w.window_id() != main.window_id())
             .unwrap();
         cx.update_window(viewer, |_, window, cx| {
+            window.set_scale_factor(1.);
             window.render_frame(cx);
             assert_eq!(window.find("slide-counter").label(), Some("3 / 3"));
+            let (_, weak) = cx.default_global::<Originals>().windows[&s2]
+                .clone()
+                .unwrap();
+            let view = weak.upgrade().unwrap();
+            assert_eq!(view.read(cx).zoom, Some(2));
+            assert_eq!(
+                view.read(cx).scroll.offset(),
+                gpui_kit::point(px(-180.), px(-120.))
+            );
+            window.press("left", cx);
+            assert_eq!(view.read(cx).zoom, None);
+            assert_eq!(view.read(cx).scroll.offset(), Default::default());
             window.remove_window();
         })
         .unwrap();
