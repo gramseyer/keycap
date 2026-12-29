@@ -156,6 +156,7 @@ pub struct Inbox {
     light_theme_picker: Option<Entity<tools::SelectPicker>>,
     dark_theme_picker: Option<Entity<tools::SelectPicker>>,
     panel: Option<Panel>,
+    panel_return_focus: Option<FocusHandle>,
     detail: detail::Detail,
     preview_scroll: ScrollHandle,
     tool_input: Entity<InputState>,
@@ -209,9 +210,7 @@ impl Inbox {
         let changes = cx.subscribe_in(&search, window, |inbox, _, event, window, cx| match event {
             InputEvent::Change => {
                 if inbox.panel_is(PanelKind::Find) {
-                    inbox.cancel_seek(cx);
-                    inbox.panel = None;
-                    inbox.find_hit = None;
+                    inbox.dismiss_panel(cx);
                 }
                 inbox.reveal_active = true;
                 cx.notify();
@@ -263,6 +262,7 @@ impl Inbox {
             light_theme_picker: None,
             dark_theme_picker: None,
             panel: None,
+            panel_return_focus: None,
             detail,
             preview_scroll: ScrollHandle::new(),
             tool_input,
@@ -553,9 +553,7 @@ impl Inbox {
     }
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_seek(cx);
-        self.panel = None;
-        self.find_hit = None;
+        self.dismiss_panel(cx);
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.focus.focus(window, cx);
@@ -917,9 +915,9 @@ impl Inbox {
                                     .selected(self.detail.open)
                                     .label("Inspector")
                                     .tooltip(if cfg!(target_os = "macos") {
-                                        "Channel details and settings  ⌘."
+                                        "Conversation details and settings  ⌘."
                                     } else {
-                                        "Channel details and settings  Ctrl+."
+                                        "Conversation details and settings  Ctrl+."
                                     })
                                     .on_click(cx.listener(|inbox, _, window, cx| {
                                         inbox.toggle_details(window, cx)
